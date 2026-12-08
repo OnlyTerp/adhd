@@ -15,6 +15,7 @@
   --edge:rgba(255,255,255,.075);--edge-hi:rgba(255,255,255,.16);--edge-lo:rgba(255,255,255,.02);
   --text:#ededf0;--text-2:#b1b5be;--text-3:#8d929c;
   --accent:#c4f26a;--accent-2:#8fe0a8;--accent-soft:rgba(196,242,106,.13);--accent-line:rgba(196,242,106,.35);
+  --focus-ring-width:2px;--focus-ring-offset:3px;--focus-ring-color:var(--accent);
   --btn:#c4f26a;--btn-ink:#10180a;--btn-glow:0 8px 28px -8px rgba(196,242,106,.55);
   --paper:rgba(14,15,18,.92);--paper-text:#e4e5e9;--paper-2:#b3b7c0;--paper-3:#8e939d;--rule:rgba(255,255,255,.07);
   --code:rgba(255,255,255,.055);--hover:rgba(255,255,255,.06);--press:rgba(255,255,255,.1);
@@ -58,7 +59,7 @@ button{cursor:pointer;background:none;border:0;padding:0;-webkit-tap-highlight-c
 button:disabled{cursor:default}
 a{color:var(--accent)}
 ::selection{background:var(--accent-soft)}
-:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:8px}
+:focus-visible{outline:var(--focus-ring-width) solid var(--focus-ring-color);outline-offset:var(--focus-ring-offset);border-radius:8px}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .skip-link{position:fixed;top:-80px;left:16px;z-index:100;background:var(--btn);color:var(--btn-ink);padding:10px 16px;border-radius:10px;text-decoration:none;font-weight:600;transition:top .2s var(--ease)}.skip-link:focus{top:12px}
 *{scrollbar-width:thin;scrollbar-color:var(--edge-hi) transparent}
@@ -116,7 +117,8 @@ body[data-state=running] .ambient i,body:not(.native) .ambient i{animation-play-
 
 /* Objective */
 .objective textarea{display:block;width:100%;resize:none;border:1px solid var(--edge);border-radius:var(--r-md);background:var(--glass-soft);color:var(--text);font-size:14.5px;line-height:1.55;padding:12px 13px;min-height:96px;max-height:220px;field-sizing:content;transition:border-color .2s var(--ease),box-shadow .2s var(--ease),background .2s var(--ease)}
-.objective textarea:focus{outline:none;border-color:var(--accent-line);box-shadow:0 0 0 4px var(--accent-soft)}
+.objective textarea:focus{outline:var(--focus-ring-width) solid transparent;border-color:var(--accent-line);box-shadow:0 0 0 4px var(--accent-soft)}
+.objective textarea:focus-visible{outline:var(--focus-ring-width) solid var(--focus-ring-color);outline-offset:var(--focus-ring-offset)}
 .objective textarea:disabled,.objective textarea[readonly]{color:var(--text);opacity:1;cursor:default;background:transparent;border-color:transparent;padding:0;min-height:0;max-height:260px;overflow:auto;-webkit-mask:linear-gradient(#000 calc(100% - 24px),transparent);mask:linear-gradient(#000 calc(100% - 24px),transparent);padding-bottom:12px}
 .objective-foot{display:flex;flex-direction:column;align-items:stretch;gap:10px;margin-top:14px}
 .hint{font-size:13px;color:var(--text-3);line-height:1.45}
@@ -257,7 +259,8 @@ body[data-state=failed] #stream-light,body[data-state=recording_failed] #stream-
 #native-feedback label:first-of-type,#native-feedback label:nth-of-type(2){grid-column:1/-1}
 #native-feedback input,#native-feedback textarea,#native-feedback select{box-sizing:border-box;width:100%;min-width:0;border:1px solid var(--rule);border-radius:10px;padding:10px 12px;background:var(--code);color:var(--paper-text);font:14px/1.5 var(--font);transition:border-color .2s,box-shadow .2s}
 #native-feedback textarea{resize:vertical;min-height:110px}
-#native-feedback input:focus,#native-feedback textarea:focus,#native-feedback select:focus{outline:none;border-color:var(--accent-line);box-shadow:0 0 0 4px var(--accent-soft)}
+#native-feedback input:focus,#native-feedback textarea:focus,#native-feedback select:focus{outline:var(--focus-ring-width) solid transparent;border-color:var(--accent-line);box-shadow:0 0 0 4px var(--accent-soft)}
+#native-feedback input:focus-visible,#native-feedback textarea:focus-visible,#native-feedback select:focus-visible{outline:var(--focus-ring-width) solid var(--focus-ring-color);outline-offset:var(--focus-ring-offset)}
 #native-feedback form button{grid-column:1/-1;justify-self:start}
 #native-evidence-result{grid-column:1/-1;margin:0;font-size:13px;color:var(--paper-3)}
 .pane-btn,#native-feedback form button,#native-sources>button,#native-history>button{height:38px;padding:0 16px;border-radius:10px;border:1px solid var(--edge);background:var(--glass-soft);color:var(--paper-text);font-size:13px;font-weight:550;margin:8px 8px 8px 0;transition:background .2s,transform .2s var(--spring)}
@@ -371,7 +374,7 @@ dialog .small{font-size:13px;color:var(--text-3)}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 @media(prefers-reduced-transparency:reduce){:root{--glass:rgba(24,26,31,.62);--glass-strong:rgba(28,30,36,.8)}:root[data-theme=light]{--glass:rgba(255,255,255,.66);--glass-strong:rgba(255,255,255,.84)}}
 @media(prefers-reduced-transparency:reduce) and (prefers-color-scheme:light){:root:not([data-theme]){--glass:rgba(255,255,255,.66);--glass-strong:rgba(255,255,255,.84)}}
-@media(forced-colors:active){.ambient{display:none}.glass,.document,dialog,.toast,.banner,.pane details,.thinker-settings{border:1px solid CanvasText;-webkit-backdrop-filter:none;backdrop-filter:none}.glass::before{display:none}.primary{border:1px solid ButtonText}.pill i,.agent-status i,#stream-light,.event::before{forced-color-adjust:none}}
+@media(forced-colors:active){:root{--focus-ring-color:Highlight}.ambient{display:none}.glass,.document,dialog,.toast,.banner,.pane details,.thinker-settings{border:1px solid CanvasText;-webkit-backdrop-filter:none;backdrop-filter:none}.glass::before{display:none}.primary{border:1px solid ButtonText}.pill i,.agent-status i,#stream-light,.event::before{forced-color-adjust:none}:focus-visible,.objective textarea:focus-visible,#native-feedback input:focus-visible,#native-feedback textarea:focus-visible,#native-feedback select:focus-visible{outline:var(--focus-ring-width) solid Highlight;outline-offset:var(--focus-ring-offset)}}
 </style></head><body><a class="skip-link" href="#main-content">Skip to workspace</a>
 <div class="ambient" aria-hidden="true"><i></i><i></i><i></i></div>
 <div class="app">
