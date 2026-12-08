@@ -62,7 +62,7 @@ function nativeRender(result){
   if(!r?.config?.maxRounds)$('iteration').textContent=String(r?.sourceCount??0);$('event-count').textContent=String(s.eventCount);
   $('elapsed').textContent=r?.startedAt?'':'—';tickElapsed();clearInterval(elapsedTimer);elapsedTimer=r?.startedAt&&!r.finishedAt&&!nativeTerminal.has(r.state)?setInterval(tickElapsed,1000):null;
   const cfg=r?.config,thinkerCount=cfg?.thinkers?.length||1,maxRounds=cfg?.maxRounds,doneRounds=r?.sourceCount??0;
-  if(maxRounds){$('iteration').textContent=doneRounds+' / '+maxRounds*thinkerCount;$('progress').style.width=Math.min(100,doneRounds/(maxRounds*thinkerCount)*100)+'%';}else $('progress').style.width='0%';
+  if(maxRounds){const total=maxRounds*thinkerCount;$('iteration').textContent=doneRounds+' / '+total;if(globalThis.setProgress)globalThis.setProgress(doneRounds,total);else $('progress').style.width=Math.min(100,doneRounds/total*100)+'%';}else if(globalThis.setProgress)globalThis.setProgress(null,null);else $('progress').style.width='0%';
   const receipt=role=>(r?.receipts||[]).find(x=>x.role===role),tr=receipt('thinker'),tk=receipt('tracker');
   if(tr)$('thinker-model').textContent=modelText(tr.model)+' · '+tr.reasoningEffort+' · '+tierText(tr.serviceTier);else if(cfg?.thinkers?.[0])$('thinker-model').textContent=modelText(cfg.thinkers[0].modelId)+' · '+cfg.thinkers[0].reasoning;
   if(tk)$('tracker-model').textContent=modelText(tk.model)+' · '+tk.reasoningEffort+' · '+tierText(tk.serviceTier);else if(cfg?.tracker)$('tracker-model').textContent=modelText(cfg.tracker.modelId)+' · '+cfg.tracker.reasoning;
