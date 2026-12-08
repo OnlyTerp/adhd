@@ -140,6 +140,17 @@ body[data-state=running] .ambient i,body:not(.native) .ambient i{animation-play-
 .agent-status i{flex:none;width:7px;height:7px;border-radius:50%;background:var(--text-3)}
 .agent.active .agent-status{color:var(--accent)}.agent.active .agent-status i{background:var(--accent);animation:beacon 1.8s ease-out infinite}
 .agent.done .agent-status i{background:var(--ok)}
+.thinker-roster{display:grid;gap:8px;margin-top:6px}
+.thinker-item{padding:8px 10px;border-radius:var(--r-sm);background:var(--glass-soft);border:1px solid var(--edge);display:grid;gap:3px}
+.thinker-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:2px 8px;font-size:12.5px}
+.thinker-head b{font-weight:600;color:var(--text);white-space:nowrap;flex:none}
+.thinker-state{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-2);white-space:nowrap}
+.thinker-state i{width:6px;height:6px;border-radius:50%;background:var(--text-3);flex:none}
+.thinker-item[data-active=true] .thinker-state{color:var(--accent)}
+.thinker-item[data-active=true] .thinker-state i{background:var(--accent);animation:beacon 1.8s ease-out infinite}
+.thinker-item[data-done=true] .thinker-state i{background:var(--ok)}
+.thinker-meta{font-size:12px;color:var(--text-2);overflow-wrap:anywhere;line-height:1.4}
+.agent.has-roster .agent-status{display:none}
 .handoff{position:relative;height:26px;margin-left:18px}
 .handoff::before{content:"";position:absolute;left:0;top:2px;bottom:2px;width:1.5px;border-radius:2px;background:linear-gradient(var(--edge-hi),var(--edge))}
 body[data-state=running] .handoff::before{background:linear-gradient(180deg,transparent,var(--accent),transparent);background-size:100% 200%;animation:flow 1.6s linear infinite}
@@ -254,12 +265,40 @@ body[data-state=failed] #stream-light,body[data-state=recording_failed] #stream-
 #native-feedback form{margin-top:26px;padding:20px;border:1px solid var(--rule);border-radius:var(--r-lg);display:grid;grid-template-columns:1fr 1fr;gap:14px}
 #native-feedback form::before{content:"Add evidence or a correction";grid-column:1/-1;font:500 20px/1.2 var(--serif)}
 #native-feedback label{display:grid;gap:6px;font-size:13px;font-weight:550;color:var(--paper-2);min-width:0}
-#native-feedback label:first-of-type,#native-feedback label:nth-of-type(2){grid-column:1/-1}
+#native-feedback label:first-of-type,#native-feedback label:nth-of-type(2),#native-feedback label:nth-of-type(5){grid-column:1/-1}
 #native-feedback input,#native-feedback textarea,#native-feedback select{box-sizing:border-box;width:100%;min-width:0;border:1px solid var(--rule);border-radius:10px;padding:10px 12px;background:var(--code);color:var(--paper-text);font:14px/1.5 var(--font);transition:border-color .2s,box-shadow .2s}
 #native-feedback textarea{resize:vertical;min-height:110px}
 #native-feedback input:focus,#native-feedback textarea:focus,#native-feedback select:focus{outline:none;border-color:var(--accent-line);box-shadow:0 0 0 4px var(--accent-soft)}
 #native-feedback form button{grid-column:1/-1;justify-self:start}
 #native-evidence-result{grid-column:1/-1;margin:0;font-size:13px;color:var(--paper-3)}
+.evidence-badge{margin-left:auto;flex:none;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:550;color:var(--accent);background:var(--accent-soft);border:1px solid var(--accent-line);font-variant-numeric:tabular-nums}
+.filter-bar{display:grid;gap:8px;margin:0 0 14px}
+.filter-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.filter-search{flex:1 1 200px;min-width:0;height:36px;padding:0 12px;border-radius:10px;border:1px solid var(--rule);background:var(--code);color:var(--paper-text);font-size:13.5px;transition:border-color .2s,box-shadow .2s}
+.filter-search:focus{outline:none;border-color:var(--accent-line);box-shadow:0 0 0 3px var(--accent-soft)}
+.filter-meta{font-size:12px;color:var(--paper-3);font-variant-numeric:tabular-nums;white-space:nowrap}
+.filter-clear{height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--edge);background:var(--glass-soft);color:var(--paper-2);font-size:12px;font-weight:550}
+.filter-clear:hover{background:var(--hover);color:var(--paper-text)}
+.filter-chips{display:flex;flex-wrap:wrap;gap:6px}
+.filter-chip{height:28px;padding:0 10px;border-radius:999px;border:1px solid var(--rule);background:var(--code);color:var(--paper-2);font-size:12px;font-weight:500;transition:background .15s,color .15s,border-color .15s}
+.filter-chip:hover{background:var(--hover);color:var(--paper-text)}
+.filter-chip[aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent);font-weight:600}
+.diff-controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin:14px 0 12px}
+.diff-pickers{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.diff-picker{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:10px;border:1px solid var(--rule);background:var(--code);font-size:12.5px;color:var(--paper-3)}
+.diff-picker select{background:transparent;border:0;color:var(--paper-text);font-size:13px;font-weight:550;padding:2px 4px;cursor:pointer;max-width:210px}
+.diff-picker select:focus{outline:none}
+.diff-mode{display:inline-flex;gap:2px;padding:3px;border-radius:10px;background:var(--code);border:1px solid var(--rule)}
+.diff-mode button{height:28px;padding:0 10px;border-radius:7px;font-size:12.5px;color:var(--paper-2);font-weight:500;transition:background .15s,color .15s}
+.diff-mode button:hover{color:var(--paper-text)}
+.diff-mode button[aria-pressed=true]{background:var(--glass-strong);color:var(--accent);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.18),0 0 0 1px var(--edge)}
+.native-diff-view{border:1px solid var(--rule);border-radius:var(--r-lg);background:var(--code);padding:14px 16px;margin-top:8px;display:grid;gap:4px;font:13.5px/1.6 var(--font)}
+.diff-summary{font-size:12px;color:var(--paper-3);margin-bottom:6px;font-variant-numeric:tabular-nums;display:flex;justify-content:space-between;gap:8px}
+.diff-line{padding:4px 10px;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;border-left:2px solid transparent}
+.diff-same{color:var(--paper-2)}
+.diff-add{background:color-mix(in srgb,var(--accent) 12%,transparent);border-left-color:var(--accent);color:var(--paper-text)}
+.diff-remove{background:color-mix(in srgb,var(--bad) 14%,transparent);border-left-color:var(--bad);color:var(--bad);text-decoration:line-through}
+.diff-empty{font-size:13px;color:var(--paper-3);margin:4px 0}
 .pane-btn,#native-feedback form button,#native-sources>button,#native-history>button{height:38px;padding:0 16px;border-radius:10px;border:1px solid var(--edge);background:var(--glass-soft);color:var(--paper-text);font-size:13px;font-weight:550;margin:8px 8px 8px 0;transition:background .2s,transform .2s var(--spring)}
 #native-feedback form button:hover:not(:disabled),#native-sources>button:hover:not(:disabled),#native-history>button:hover:not(:disabled){background:var(--hover);transform:translateY(-1px)}
 #native-sources>button:disabled,#native-history>button:disabled,#native-feedback form button:disabled{opacity:.45}
@@ -394,7 +433,7 @@ dialog .small{font-size:13px;color:var(--text-3)}
     <div class="objective-foot"><button id="start" class="primary">Start preview <span>↗</span></button><span id="mode-label" class="hint">Connection not verified</span></div>
   </section>
   <section class="card glass team" aria-label="The team">
-    <div class="card-label">The team <span class="count">2</span></div>
+    <div class="card-label">The team <span class="count" id="team-count">2</span></div>
     <div class="agent" id="thinker"><span class="avatar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0-3.5 10.9V16h7v-2.1A6 6 0 0 0 12 3Z"/><path d="M9.5 19h5M10.5 21.5h3"/></svg></span><div><div class="agent-name">Thinker <span class="agent-role">explores</span></div><div class="agent-model" id="thinker-model">Deep reasoning, no tool calls</div><div class="agent-status"><i></i><span id="thinker-status">Ready to explore</span></div></div></div>
     <div class="handoff" aria-hidden="true"><span>published rounds</span></div>
     <div class="agent" id="tracker"><span class="avatar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9.5 13h6M9.5 16.5h4"/></svg></span><div><div class="agent-name">Tracker <span class="agent-role">records</span></div><div class="agent-model" id="tracker-model">Builds the living document</div><div class="agent-status"><i></i><span id="tracker-status">Waiting for a checkpoint</span></div></div></div>
@@ -426,7 +465,7 @@ dialog .small{font-size:13px;color:var(--text-3)}
     </div>
     <div class="pane" id="pane-evidence" role="tabpanel" aria-labelledby="tab-evidence" hidden><div class="panel-head"><h2>Evidence &amp; feedback</h2><p>What the tracker found, the questions it is tracking, and corrections you have added. New evidence reaches the thinker on its next round.</p></div></div>
     <div class="pane" id="pane-sources" role="tabpanel" aria-labelledby="tab-sources" hidden><div class="panel-head"><h2>Source archive</h2><p>Every round the thinker published, kept exactly as written. Citations in the synthesis open here.</p></div></div>
-    <div class="pane" id="pane-history" role="tabpanel" aria-labelledby="tab-history" hidden><div class="panel-head"><h2>Revision history</h2><p>Each saved synthesis, in order. Load two to compare them side by side.</p></div></div>
+    <div class="pane" id="pane-history" role="tabpanel" aria-labelledby="tab-history" hidden><div class="panel-head"><h2>Revision history</h2><p>Compare published synthesis snapshots across completed research rounds.</p></div></div>
   </div>
   <div class="doc-bottom"><span class="stream"><i id="stream-light"></i><span id="stream-state" role="status" aria-live="polite" aria-atomic="true">Preview ready</span></span><span id="word-count">0 words</span></div>
 </section>
@@ -448,7 +487,7 @@ dialog .small{font-size:13px;color:var(--text-3)}
 </aside>
 </main>
 </div>
-<dialog id="connection" aria-labelledby="connection-title"><button id="close" aria-label="Close">×</button><div class="eyebrow">Honest by design</div><h2 id="connection-title">Workspace connection</h2><p id="connection-detail">Connection not verified.</p><div class="connection-row"><span>Document stream</span><b>See status below</b></div><div class="connection-row"><span>ChatGPT / Claude adapter</span><b>Capability checked</b></div><div class="connection-row"><span>Native goal loop</span><b>Not started</b></div><p class="small">A production integration should stream published research summaries, citations, decisions, and document edits. It must not claim access to private model reasoning.</p></dialog>
+<dialog id="connection" aria-labelledby="connection-title"><button id="close" aria-label="Close">×</button><div class="eyebrow">Honest by design</div><h2 id="connection-title">Workspace connection</h2><p id="connection-detail">Connection not verified.</p><div class="connection-row"><span>Document stream</span><b id="conn-stream">See status below</b></div><div class="connection-row"><span id="conn-adapter-label">Model backends</span><b id="conn-adapter">Capability checked</b></div><div class="connection-row"><span>Native goal loop</span><b id="conn-loop">Not started</b></div><p class="small">A production integration should stream published research summaries, citations, decisions, and document edits. It must not claim access to private model reasoning.</p></dialog>
 <dialog id="confirm-stop" aria-labelledby="confirm-stop-title"><h2 id="confirm-stop-title">Stop this research?</h2><p>The round in progress ends without being published. Everything already published stays in the notebook.</p><div class="confirm-actions"><button type="button" id="confirm-stop-cancel" autofocus>Keep running</button><button type="button" class="danger" id="confirm-stop-ok">Stop research</button></div></dialog>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script>(()=>{const root=document.documentElement,$=id=>document.getElementById(id);
