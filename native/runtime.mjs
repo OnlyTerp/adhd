@@ -1,8 +1,8 @@
 import {HostRouter,backendOf} from './router.mjs';
 import {randomUUID} from 'node:crypto';
 import {processIdentity} from './identity.mjs';
-import {digest} from './store.mjs';
-import {thinkerInstructions,trackerInstructions,trackerSchema,emptyFeedback,clampFeedback} from './feedback.mjs';
+import {digest,VERDICTS} from './store.mjs';
+import {thinkerInstructions,trackerInstructions,trackerSchema,verifierInstructions,verifierSchema,emptyFeedback,clampFeedback} from './feedback.mjs';
 
 const bytes=s=>Buffer.byteLength(s);
 const MARKER=/<!--\s*loop:\s*(continue|complete|blocked|idle)\s*-->/gi;
@@ -53,7 +53,9 @@ export function configuration(input={}){
   if(!Number.isInteger(maxUsagePercent)||maxUsagePercent<1||maxUsagePercent>100||typeof allowCredits!=='boolean')throw new Error('maxUsagePercent must be an integer 1–100 and allowCredits a boolean');
   const maxPending=input.maxPending??12,maxPendingBytes=input.maxPendingBytes??25165824,trackerContextBytes=input.trackerContextBytes??2097152,recorderRetries=input.recorderRetries??1;
   if(!Number.isInteger(maxPending)||maxPending<1||maxPending>100||!Number.isInteger(maxPendingBytes)||maxPendingBytes<2097152||maxPendingBytes>67108864||!Number.isInteger(trackerContextBytes)||trackerContextBytes<16384||trackerContextBytes>8388608||!Number.isInteger(recorderRetries)||recorderRetries<0||recorderRetries>3)throw new Error('Invalid recorder capacity or retry bounds');
-  return {thinkers:thinkers.map(t=>selection(t,'thinker')),tracker:trackerChoice(input.tracker,thinkers),maxRounds,maxMinutes,maxPending,maxPendingBytes,trackerContextBytes,recorderRetries,feedbackEnabled:input.feedbackEnabled!==false,maxUsagePercent,allowCredits,maxTokens,...(continuous?{continuous:true}:{})};
+  const verifier=input.verifier!==undefined?selection(input.verifier,'verifier'):undefined;
+  const verifierEnabled=input.verifierEnabled===undefined?undefined:Boolean(input.verifierEnabled);
+  return {thinkers:thinkers.map(t=>selection(t,'thinker')),tracker:trackerChoice(input.tracker,thinkers),...(verifier?{verifier}:{}),...(verifierEnabled===false?{verifierEnabled:false}:{}),maxRounds,maxMinutes,maxPending,maxPendingBytes,trackerContextBytes,recorderRetries,feedbackEnabled:input.feedbackEnabled!==false,maxUsagePercent,allowCredits,maxTokens,...(continuous?{continuous:true}:{})};
 }
 // {usedPercent, exhausted} from a Codex account/rateLimits/read result, or null.
 export function planUsage(limits){
@@ -90,9 +92,12 @@ export class Runtime {
 }
 class ResearchRun {
   constructor(runtime,id,config,previous){
-    Object.assign(this,{runtime,store:runtime.store,id,config,state:previous?'recovering':'starting',actors:[],receipts:previous?.detail.receipts??[],toolCalls:previous?.detail.toolCalls??0,startedAt:previous?.detail.startedAt??new Date().toISOString(),error:null,reason:previous?.detail.reason??null,trackTask:null,finished:false,stopTask:null,stopIntent:false,closing:false,waiters:new Set(),recordOnly:Boolean(previous),epoch:runtime.store.run(id).epoch});
+    Object.assign(this,{runtime,store:runtime.store,id,config,state:previous?'recovering':'starting',actors:[],receipts:previous?.detail.receipts??[],toolCalls:previous?.detail.toolCalls??0,startedAt:previous?.detail.startedAt??new Date().toISOString(),error:null,reason:previous?.detail.reason??null,trackTask:null,verifyTask:null,verifyDirty:false,verifyScheduled:null,finished:false,stopTask:null,stopIntent:false,closing:false,waiters:new Set(),recordOnly:Boolean(previous),epoch:runtime.store.run(id).epoch});
     this.outcome=previous?.detail.outcome??(previous?previous.state:null);
+    this.verifierChoice=config.verifier??config.tracker;
+    this.verifierEnabled=config.verifierEnabled!==false;
     this.recorder={status:'waiting',error:null,retries:0,uncertain:false,contextBudgetBytes:config.trackerContextBytes};
+    this.verifier={status:'waiting',error:null,verifiedCount:0,totalCount:0,revisionSequence:0};
     this.metrics={submittedBytes:0,generatedBytes:0,turns:0,trackerRotations:0,trackerLatencyMs:0,...previous?.detail.metrics};
     this.termination={status:'pending'};this.recoveryStartedAt=previous?new Date().toISOString():null;
     this.store.audit(id,'host',previous?'recording_recovery':'starting',{config,epoch:this.epoch});this.persist();
@@ -120,7 +125,7 @@ class ResearchRun {
     this.timer=setTimeout(()=>{if(this.finished||this.stopIntent)return;this.drain.capHit=true;this.reason='time_limit';this.store.audit(this.id,'host','drain_limit',{pending:this.store.pending(this.id).n});void this.control('stop');},this.drainMs);
   }
   detail(){
-    return {startedAt:this.startedAt,finishedAt:this.finishedAt??null,drain:this.drain??null,recoveryStartedAt:this.recoveryStartedAt,error:this.error,reason:this.reason,outcome:this.outcome,termination:this.termination,host:this.host??null,hostConnected:Boolean(this.client&&!this.closing&&!this.finished),receipts:this.receipts,toolCalls:this.toolCalls,toolBoundary:'tools restricted; observed calls counted',trackerBusy:Boolean(this.trackTask),allIdle:Boolean(this.allIdle),recorder:this.store.recorderStatus(this.id,this.recorder),metrics:this.metrics,thinkers:this.actors.filter(a=>a.role==='thinker').map(a=>({thinker:a.index,round:a.round,status:a.inflight?'thinking':a.done?'finished':a.waiting??'ready'})),drafts:this.actors.filter(a=>a.role==='thinker'&&a.pending).map(a=>({thinker:a.index,text:[...a.pending.buckets.values()].flatMap(b=>[...b.items.values()].map(i=>i.text)).join('\n\n').slice(-20000)}))};
+    return {startedAt:this.startedAt,finishedAt:this.finishedAt??null,drain:this.drain??null,recoveryStartedAt:this.recoveryStartedAt,error:this.error,reason:this.reason,outcome:this.outcome,termination:this.termination,host:this.host??null,hostConnected:Boolean(this.client&&!this.closing&&!this.finished),receipts:this.receipts,toolCalls:this.toolCalls,toolBoundary:'tools restricted; observed calls counted',trackerBusy:Boolean(this.trackTask),verifierBusy:Boolean(this.verifyTask),allIdle:Boolean(this.allIdle),recorder:this.store.recorderStatus(this.id,this.recorder),verifier:this.verifier,metrics:this.metrics,thinkers:this.actors.filter(a=>a.role==='thinker').map(a=>({thinker:a.index,round:a.round,status:a.inflight?'thinking':a.done?'finished':a.waiting??'ready'})),drafts:this.actors.filter(a=>a.role==='thinker'&&a.pending).map(a=>({thinker:a.index,text:[...a.pending.buckets.values()].flatMap(b=>[...b.items.values()].map(i=>i.text)).join('\n\n').slice(-20000)}))};
   }
   persist(){this.store.save(this.id,this.state,this.detail(),this.epoch);}
   wake(){for(const fn of this.waiters)fn();this.waiters.clear();}
@@ -128,6 +133,7 @@ class ResearchRun {
   scheduleExport(){if(this.exportScheduled)return;this.exportScheduled=setImmediate(()=>{this.exportScheduled=null;if(this.runtime.ownedRun(this.id)===this)this.store.export(this.id);});}
   flushExport(){if(this.exportScheduled){clearImmediate(this.exportScheduled);this.exportScheduled=null;this.store.export(this.id);}}
   scheduleTracker(){if(this.trackerScheduled||!this.trackerReady||this.stopIntent||this.finished||this.closing)return;this.trackerScheduled=setImmediate(()=>{this.trackerScheduled=null;void this.track();});}
+  scheduleVerifier(){if(!this.verifierEnabled||this.verifyScheduled||this.stopIntent||this.finished||this.closing||this.usageGuard)return;this.verifyScheduled=setImmediate(()=>{this.verifyScheduled=null;void this.verify();});}
   // Codex reports plan usage per limit ID; updates are sparse, so merge them.
   // At 100% Codex silently continues on purchased credits (one Astra round cost ~$90 on 2026-11-16);
   // Claude reports paid extra usage as overage. Either stops the run unless allowCredits is true.
@@ -155,7 +161,9 @@ class ResearchRun {
   pauseReady(){if(this.state==='pausing'&&this.actors.filter(a=>a.role==='thinker').every(a=>!a.inflight)){this.state='paused';this.persist();}}
   expected(e){return e.expectedStop===true||(e.code==='HOST_CLOSED'&&this.closing);}
   async addActor(choice,role,index){
-    const receipt=await this.client.thread(choice,role==='tracker'?trackerInstructions:thinkerInstructions,this.store.directory,role==='tracker'?{outputSchema:trackerSchema}:{});
+    const instructions=role==='tracker'?trackerInstructions:role==='verifier'?verifierInstructions:thinkerInstructions;
+    const opts=role==='tracker'?{outputSchema:trackerSchema}:role==='verifier'?{outputSchema:verifierSchema}:{};
+    const receipt=await this.client.thread(choice,instructions,this.store.directory,opts);
     if(this.client.hostIdentity)this.host=this.client.hostIdentity();
     if(this.stopIntent||this.closing||this.finished){const error=new Error('Admission closed');error.expectedStop=true;throw error;}
     const actor={...receipt,choice,role,index,round:0,done:false,pending:null,inflight:false,contextBytes:0};this.actors.push(actor);this.receipts.push({...receipt,role,thinker:role==='thinker'?index:null,epoch:this.epoch});this.store.audit(this.id,'host','thread_admitted',{...receipt,role,epoch:this.epoch});this.persist();return actor;
@@ -165,7 +173,7 @@ class ResearchRun {
     this.client.on('notification',m=>this.notification(m));
     this.client.on('forbiddenRequest',()=>{this.toolCalls++;void this.fail(new Error('A research worker attempted a host tool request.'));});
     this.client.on('disconnect',e=>{if(this.closing)e.code='HOST_CLOSED';for(const a of this.actors){const p=a.pending;if(p){a.pending=null;p.reject(e);}}if(!this.finished&&!this.closing)void this.fail(e);});
-    const choices0=this.recordOnly?[this.config.tracker]:[...this.config.thinkers,this.config.tracker];
+    const choices0=this.recordOnly?[this.config.tracker]:[...this.config.thinkers,this.config.tracker,...(this.verifierEnabled&&this.verifierChoice?[this.verifierChoice]:[])];
     await this.client.initialize({backends:[...new Set(choices0.map(backendOf))]});if(this.stopIntent)return this.stopTask;
     for(const b of new Set(choices0.map(backendOf))){const cap=this.client.capabilities?.(b)??{};
       if(cap.billing==='per-token'&&!this.config.maxTokens&&(this.config.continuous||!this.config.allowCredits))throw new Error(b+' bills per token. Set maxTokens (a token budget for the whole run) to use it.');}
@@ -192,6 +200,7 @@ class ResearchRun {
     if(this.stopIntent||this.finished)return this.stopTask;
     this.outcome=this.recordOnly?this.outcome:['round_limit','time_limit'].includes(this.reason)?'limited':this.reason==='external_evidence_required'?'blocked':'completed';
     this.state='draining';this.persist();await this.trackerBoot;await this.track();
+    if(!this.stopIntent&&!this.finished&&!this.usageGuard&&this.verifierEnabled)await this.verify().catch(()=>{});
     if(!this.stopIntent&&!this.finished){const pending=this.store.pending(this.id);await this.finish(pending.n||pending.evidencePending?'recording_failed':this.outcome);}else await this.stopTask;
   }
   notification(msg){
@@ -235,7 +244,7 @@ class ResearchRun {
       const b=pending.buckets.get(r.turn.id);if(b?.complete)this.settle(a,b);
       const result=await completion;const generated=bytes(result.text),durationMs=Date.now()-started;a.lastCompletedAt=result.completedAt;this.metrics.generatedBytes+=generated;a.contextBytes+=generated;if(a.role==='tracker')this.metrics.trackerLatencyMs=durationMs;
       const usage=result.usage?{inputTokens:result.usage.inputTokens??0,cachedInputTokens:result.usage.cachedInputTokens??0,cacheWriteInputTokens:result.usage.cacheWriteInputTokens??0,outputTokens:result.usage.outputTokens??0,reasoningOutputTokens:result.usage.reasoningOutputTokens??0}:null;
-      if(usage){const t=this.metrics.tokens??={inputTokens:0,cachedInputTokens:0,cacheWriteInputTokens:0,outputTokens:0,reasoningOutputTokens:0,thinkerOutputTokens:0,trackerOutputTokens:0};for(const k of ['inputTokens','cachedInputTokens','cacheWriteInputTokens','outputTokens','reasoningOutputTokens'])t[k]+=usage[k];t[a.role+'OutputTokens']+=usage.outputTokens;t.cacheHitPercent=t.inputTokens?Math.round(100*t.cachedInputTokens/t.inputTokens):0;this.tokenBudget();}
+      if(usage){const t=this.metrics.tokens??={inputTokens:0,cachedInputTokens:0,cacheWriteInputTokens:0,outputTokens:0,reasoningOutputTokens:0,thinkerOutputTokens:0,trackerOutputTokens:0,verifierOutputTokens:0};for(const k of ['inputTokens','cachedInputTokens','cacheWriteInputTokens','outputTokens','reasoningOutputTokens'])t[k]+=usage[k];t[a.role+'OutputTokens']=(t[a.role+'OutputTokens']??0)+usage.outputTokens;t.cacheHitPercent=t.inputTokens?Math.round(100*t.cachedInputTokens/t.inputTokens):0;this.tokenBudget();}
       this.store.audit(this.id,a.role,'turn_metrics',{turnId:result.turnId,submittedBytes:bytes(prompt),generatedBytes:generated,durationMs,...(usage?{usage}:{})});return result;
     }catch(e){if(a.pending===pending)a.pending=null;throw e;}
   }
@@ -347,7 +356,7 @@ class ResearchRun {
           const result=await this.turn(tracker,prompt+(attempts?'\nThe previous completed response was invalid. Repair the schema/citations; return valid JSON only. Error: '+this.recorder.error:''),trackerSchema,{inputRevision:packet.revision,inputHash:packet.hash,feedbackRevision,feedbackHash:digest(latest?.feedback??emptyFeedback()),sourceIds:batch.map(s=>s.uid)});
           ended=true;if(result.structured){this.metrics.structuredRejections=(this.metrics.structuredRejections??0)+result.structured.rejections;if(result.structured.repaired)this.metrics.structuredRepairs=(this.metrics.structuredRepairs??0)+1;this.store.audit(this.id,'tracker','structured_rejected',result.structured);}
           const parsed=JSON.parse(result.text);if(!parsed.feedback)throw new Error('Missing feedback ledger');const {feedback:ledger,clamped}=clampFeedback(parsed.feedback);if(clamped)this.store.audit(this.id,'tracker','ledger_clamped',clamped);const cited=this.store.pruneCitations(this.id,through,packet.revision,parsed.markdown,ledger);if(cited.dropped.length)this.store.audit(this.id,'tracker','citations_dropped',{count:cited.dropped.length,ids:cited.dropped.slice(0,20)});this.store.record(this.id,through,cited.markdown,cited.feedback,packet.revision,{exportNow:false});tracker.primed=true;tracker.reanchor=Boolean(result.structured?.repaired);tracker.compacted=false;tracker.seenPacketRevision=packet.revision;this.scheduleExport();
-          this.recorder={...this.recorder,status:'current',error:null,uncertain:false};this.persist();this.wake();break;
+          this.recorder={...this.recorder,status:'current',error:null,uncertain:false};this.persist();this.wake();this.scheduleVerifier();break;
         }catch(e){
           if(this.expected(e))return;
           if(!ended&&!e.turnEnded)e.uncertain=true;
@@ -357,6 +366,70 @@ class ResearchRun {
         }
       }
     }
+  }
+  verify(){
+    this.verifyDirty=true;
+    if(this.verifyTask)return this.verifyTask;
+    if(!this.verifierEnabled||this.finished||this.stopIntent||this.closing||this.usageGuard)return Promise.resolve();
+    this.verifyTask=(async()=>{
+      try{do{this.verifyDirty=false;await this.verifyLoop();}while(this.verifyDirty&&!this.stopIntent&&!this.finished&&!this.closing&&!this.usageGuard);}
+      catch(e){if(!this.expected(e)){this.verifier={...this.verifier,status:'error',error:e.message};this.store.audit(this.id,'verifier','error',{error:e.message});}}
+      finally{this.verifyTask=null;if(!this.finished)this.persist();this.wake();}
+    })();return this.verifyTask;
+  }
+  async verifyLoop(){
+    const rev=this.store.latest(this.id);if(!rev)return;
+    const findings=rev.feedback?.findings??[];
+    if(!findings.length){this.verifier={status:'current',error:null,verifiedCount:0,totalCount:0,revisionSequence:rev.sequence};this.persist();return;}
+    const claimHash=f=>digest({id:f.id,summary:f.summary,sourceIds:f.sourceIds,evidenceIds:f.evidenceIds});
+    const existingForRev=new Set(this.store.verifications(this.id,rev.sequence).map(v=>v.claim_id));
+    const priorByHash=new Map();
+    for(const v of this.store.verifications(this.id))priorByHash.set(v.claim_hash,v);
+    const immediate=[],toVerify=[];
+    for(const f of findings){
+      if(existingForRev.has(f.id))continue;
+      const h=claimHash(f);
+      if(!f.sourceIds.length&&!f.evidenceIds.length){
+        immediate.push({claimId:f.id,verdict:'unverified',rationale:'No source or evidence citations provided.',citedSources:[],citedEvidence:[],claimHash:h});
+      }else if(priorByHash.has(h)){
+        const prev=priorByHash.get(h);
+        immediate.push({claimId:f.id,verdict:prev.verdict,rationale:prev.rationale,citedSources:f.sourceIds,citedEvidence:f.evidenceIds,claimHash:h});
+      }else{
+        toVerify.push({finding:f,claimHash:h});
+      }
+    }
+    if(immediate.length){this.store.saveVerifications(this.id,rev.sequence,immediate);this.scheduleExport();}
+    if(!toVerify.length){
+      const count=this.store.verifications(this.id,rev.sequence).length;
+      this.verifier={status:'current',error:null,verifiedCount:count,totalCount:findings.length,revisionSequence:rev.sequence};this.persist();return;
+    }
+    if(this.stopIntent||this.finished||this.closing||this.usageGuard){
+      const count=this.store.verifications(this.id,rev.sequence).length;
+      this.verifier={...this.verifier,status:'paused',verifiedCount:count,totalCount:findings.length,revisionSequence:rev.sequence};this.persist();return;
+    }
+    this.verifier={...this.verifier,status:'verifying',error:null,totalCount:findings.length,revisionSequence:rev.sequence};this.persist();
+    let verifier=this.actors.find(a=>a.role==='verifier'&&!a.retired);
+    if(!verifier){this.client.validate(this.verifierChoice);verifier=await this.addActor(this.verifierChoice,'verifier',0);}
+    if(this.stopIntent||this.finished||this.closing||this.usageGuard)return;
+    const wantedSources=new Set(toVerify.flatMap(x=>x.finding.sourceIds));
+    const wantedEvidence=new Set(toVerify.flatMap(x=>x.finding.evidenceIds));
+    const allSources=this.store.sources(this.id).filter(s=>wantedSources.has(s.uid)).map(s=>({id:s.uid,thinker:s.thinker,round:s.round,text:s.text}));
+    const allEvidence=this.store.evidence(this.id).filter(e=>wantedEvidence.has(e.uid)).map(e=>({id:e.uid,status:e.payload.status,provenance:e.payload.provenance,text:e.payload.text}));
+    const claimsPayload=toVerify.map(({finding:f})=>({claimId:f.id,kind:f.kind,summary:f.summary,sourceIds:f.sourceIds,evidenceIds:f.evidenceIds}));
+    const prompt='Objective:\n'+this.store.workspace(this.id).goal+'\n\nFindings to verify (reference data):\n'+JSON.stringify(claimsPayload)+'\n\nCited verbatim sources (reference data):\n'+JSON.stringify(allSources)+'\n\nCited verbatim evidence (reference data):\n'+JSON.stringify(allEvidence)+'\n\nEvaluate each finding strictly against its cited verbatim sources and evidence. Return JSON only with {verdicts:[{claimId,verdict,rationale}]}.';
+    const result=await this.turn(verifier,prompt,verifierSchema,{revisionSequence:rev.sequence,claimIds:toVerify.map(x=>x.finding.id)});
+    const parsed=JSON.parse(result.text);
+    const byId=new Map((Array.isArray(parsed?.verdicts)?parsed.verdicts:[]).map(v=>[v.claimId,v]));
+    const saved=toVerify.map(({finding:f,claimHash:h})=>{
+      const v=byId.get(f.id);
+      const verdict=VERDICTS.includes(v?.verdict)?v.verdict:'unverified';
+      const rationale=typeof v?.rationale==='string'&&v.rationale.trim()?v.rationale.trim().slice(0,1900):'Verifier did not return a rationale for this claim.';
+      return {claimId:f.id,verdict,rationale,citedSources:f.sourceIds,citedEvidence:f.evidenceIds,claimHash:h};
+    });
+    this.store.saveVerifications(this.id,rev.sequence,saved);
+    const totalVerified=this.store.verifications(this.id,rev.sequence).length;
+    this.verifier={status:'current',error:null,verifiedCount:totalVerified,totalCount:findings.length,revisionSequence:rev.sequence};
+    this.persist();this.scheduleExport();
   }
   async control(action){
     if(action==='pause'){if(this.state!=='running')throw new Error('Only a running loop can pause');this.state='pausing';this.pauseReady();this.persist();return;}
@@ -386,7 +459,7 @@ class ResearchRun {
   async finish(state){
     if(this.finished)return;await this.closeHost();if(this.finished)return;
     if(!this.stopIntent&&this.hasWork())state='recording_failed';
-    this.finished=true;clearTimeout(this.timer);clearImmediate(this.trackerScheduled);clearImmediate(this.exportScheduled);this.trackerScheduled=null;this.exportScheduled=null;this.finishedAt=new Date().toISOString();this.state=this.termination.status==='confirmed'?state:'interrupted';
+    this.finished=true;clearTimeout(this.timer);clearImmediate(this.trackerScheduled);clearImmediate(this.verifyScheduled);clearImmediate(this.exportScheduled);this.trackerScheduled=null;this.verifyScheduled=null;this.exportScheduled=null;this.finishedAt=new Date().toISOString();this.state=this.termination.status==='confirmed'?state:'interrupted';
     if(this.error)this.state='failed';if(!this.outcome)this.outcome=state;
     this.recorder.status=this.hasWork()?(this.recorder.status==='blocked'?'blocked':'pending'):'current';
     this.persist();this.store.export(this.id);this.store.audit(this.id,'host',this.state,{outcome:this.outcome,reason:this.reason,error:this.error,termination:this.termination});this.wake();
