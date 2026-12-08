@@ -164,8 +164,8 @@ test('SQLite FTS5 cross-session search indexes objectives, rounds, notes, and ev
   const store=new Store(dir);
   const runtime=new Runtime(store);
   const web=await serve(runtime);
-  let storeClosed=false;
-  t.after(async()=>{await web.close();await runtime.close();if(!storeClosed)store.close();rmSync(dir,{recursive:true,force:true});});
+  let storeClosed=false,store2=null;
+  t.after(async()=>{await web.close();await runtime.close();if(store2)store2.close();if(!storeClosed)store.close();rmSync(dir,{recursive:true,force:true});});
 
   const s1=store.prepare({goal:'Investigate checkout timeout spikes in payment gateway',requestId:'fts-1'});
   store.source(s1,{turnId:'t1-1',threadId:'th-1',thinker:1,round:1,model:'gpt-6-astra',text:'Connection pool exhaustion caused 410ms checkout latency spikes.'});
@@ -217,8 +217,7 @@ test('SQLite FTS5 cross-session search indexes objectives, rounds, notes, and ev
   store.db.exec('DELETE FROM search_index');
   assert.equal(store.search({query:'starvation'}).total,0);
   store.close();storeClosed=true;
-  const store2=new Store(dir);
-  t.after(()=>store2.close());
+  store2=new Store(dir);
   assert.equal(store2.search({query:'starvation'}).total,1,'backfillSearchIndex should repopulate FTS5 index on startup');
 });
 
