@@ -1,7 +1,7 @@
 import {homedir} from 'node:os';
 import {join as joinPath} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {mkdirSync,writeFileSync,renameSync} from 'node:fs';
+import {mkdirSync,writeFileSync,renameSync,readFileSync,existsSync} from 'node:fs';
 import path from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
@@ -9,10 +9,68 @@ import {processIdentity,sameProcess} from './identity.mjs';
 
 const ownProcess=processIdentity(process.pid);
 export const terminalStates=['completed','stopped','failed','interrupted','limited','blocked','recording_failed','restored'];
+export const VERDICTS=['supported','unsupported','contradicted','unverified'];
+export const SEARCH_RECORD_TYPES=['objective','round','note','evidence'];
+const ALLOWED_IMAGE_TYPES={'image/png':'png','image/jpeg':'jpg','image/webp':'webp'};
+const MAX_IMAGE_BYTES=5*1024*1024;
+const MAX_ATTACHMENTS_PER_EVIDENCE=4;
 export const digest=value=>createHash('sha256').update(typeof value==='string'?value:JSON.stringify(value)).digest('hex');
+const digestBuffer=buf=>createHash('sha256').update(buf).digest('hex');
 const iso=()=>new Date().toISOString();
 const bounded=(s,label,max)=>{if(typeof s!=='string'||!s.trim()||Buffer.byteLength(s)>max)throw new Error('Invalid '+label);return s;};
 const pageSize=n=>Math.max(1,Math.min(20,Number.isInteger(n)?n:5));
+function validateImageBuffer(buf,mimeType){
+  if(!Buffer.isBuffer(buf)||!buf.length||buf.length>MAX_IMAGE_BYTES)throw new Error('Image attachment must be 1 byte to 5 MiB');
+  if(mimeType==='image/png')return buf.length>=8&&buf[0]===0x89&&buf[1]===0x50&&buf[2]===0x4e&&buf[3]===0x47&&buf[4]===0x0d&&buf[5]===0x0a&&buf[6]===0x1a&&buf[7]===0x0a;
+  if(mimeType==='image/jpeg')return buf.length>=3&&buf[0]===0xff&&buf[1]===0xd8&&buf[2]===0xff;
+  if(mimeType==='image/webp')return buf.length>=12&&buf.subarray(0,4).toString('ascii')==='RIFF'&&buf.subarray(8,12).toString('ascii')==='WEBP';
+  return false;
+}
+function sanitizeFtsQuery(raw){
+  const parts=[];
+  for(const m of raw.matchAll(/"([^"]+)"|([^\s]+)/g)){
+    const phrase=m[1],word=m[2];
+    if(phrase){
+      const clean=phrase.replace(/[^\p{L}\p{N}_-]+/gu,' ').trim();
+      if(clean)parts.push('"'+clean.replaceAll('"','""')+'"');
+    }else if(word){
+      const clean=word.replace(/[^\p{L}\p{N}_-]+/gu,' ').trim();
+      if(!clean)continue;
+      for(const tok of clean.split(/\s+/)){
+        if(!tok)continue;
+        parts.push('"'+tok.replaceAll('"','""')+'"'+(tok.length>=2?'*':''));
+      }
+    }
+  }
+  return parts.join(' ');
+}
+function formatSnippet(raw){
+  if(typeof raw!=='string')return '';
+  return raw.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('\u0001','<mark>').replaceAll('\u0002','</mark>');
+}
+function parseAttachments(attachments){
+  if(attachments===undefined||attachments===null)return [];
+  if(!Array.isArray(attachments))throw new Error('attachments must be an array');
+  if(attachments.length>MAX_ATTACHMENTS_PER_EVIDENCE)throw new Error('At most '+MAX_ATTACHMENTS_PER_EVIDENCE+' image attachments per evidence record');
+  return attachments.map((att,i)=>{
+    if(!att||typeof att!=='object')throw new Error('Invalid image attachment at index '+i);
+    const mimeType=String(att.mimeType||'').toLowerCase();
+    const ext=ALLOWED_IMAGE_TYPES[mimeType];
+    if(!ext)throw new Error('Unsupported image attachment type: '+(att.mimeType||'unknown')+'. Only PNG, JPEG, and WebP are allowed.');
+    const rawName=typeof att.filename==='string'&&att.filename.trim()?att.filename.trim():'image-'+(i+1)+'.'+ext;
+    const filename=rawName.replace(/[/\\<>:"|?*\x00-\x1f]+/g,'_').slice(0,128)||('image-'+(i+1)+'.'+ext);
+    let buf;
+    if(typeof att.dataBase64==='string'){
+      const b64=att.dataBase64.replace(/^data:image\/[a-z+]+;base64,/i,'').trim();
+      if(!b64||!/^[A-Za-z0-9+/=\s]+$/.test(b64))throw new Error('Invalid base64 image data');
+      buf=Buffer.from(b64,'base64');
+    }else if(typeof att.filePath==='string'&&path.isAbsolute(att.filePath)){
+      buf=readFileSync(att.filePath);
+    }else throw new Error('Image attachment needs dataBase64 or absolute filePath');
+    if(!validateImageBuffer(buf,mimeType))throw new Error('Image attachment bytes do not match declared type '+mimeType);
+    return {filename,mimeType,ext,bytes:buf.length,sha256:digestBuffer(buf),buffer:buf};
+  });
+}
 
 export class Store {
   constructor(directory){
@@ -28,25 +86,105 @@ export class Store {
       "CREATE TABLE IF NOT EXISTS packets(session_id TEXT NOT NULL,revision INTEGER NOT NULL,data TEXT NOT NULL,hash TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(session_id,revision));"+
       "CREATE TABLE IF NOT EXISTS exports(session_id TEXT PRIMARY KEY,source_head INTEGER NOT NULL,revision_head INTEGER NOT NULL,input_revision INTEGER NOT NULL,path TEXT,error TEXT,updated_at TEXT NOT NULL);"+
       "CREATE TABLE IF NOT EXISTS reservations(session_id TEXT NOT NULL,operation_id TEXT PRIMARY KEY,epoch INTEGER NOT NULL,bytes INTEGER NOT NULL,created_at TEXT NOT NULL);"+
-      "CREATE INDEX IF NOT EXISTS source_session ON sources(session_id,sequence);CREATE INDEX IF NOT EXISTS revision_session ON revisions(session_id,sequence);CREATE INDEX IF NOT EXISTS audit_session ON audit(session_id,sequence);");
+      "CREATE TABLE IF NOT EXISTS verifications(sequence INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,revision_sequence INTEGER NOT NULL,claim_id TEXT NOT NULL,verdict TEXT NOT NULL,rationale TEXT NOT NULL,cited_sources TEXT NOT NULL,cited_evidence TEXT NOT NULL,claim_hash TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(session_id,revision_sequence,claim_id));"+
+      "CREATE TABLE IF NOT EXISTS evidence_assets(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,evidence_uid TEXT NOT NULL,filename TEXT NOT NULL,mime_type TEXT NOT NULL,ext TEXT NOT NULL,bytes INTEGER NOT NULL,sha256 TEXT NOT NULL,created_at TEXT NOT NULL);"+
+      "CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(session_id UNINDEXED,record_type UNINDEXED,record_id UNINDEXED,title,body,created_at UNINDEXED,tokenize='unicode61');"+
+      "CREATE INDEX IF NOT EXISTS source_session ON sources(session_id,sequence);CREATE INDEX IF NOT EXISTS revision_session ON revisions(session_id,sequence);CREATE INDEX IF NOT EXISTS audit_session ON audit(session_id,sequence);CREATE INDEX IF NOT EXISTS verification_session ON verifications(session_id,revision_sequence,sequence);CREATE INDEX IF NOT EXISTS asset_session ON evidence_assets(session_id,evidence_uid);");
     for(const [table,columns] of Object.entries({runs:{owner_token:"TEXT NOT NULL DEFAULT ''",epoch:'INTEGER NOT NULL DEFAULT 1'},sources:{uid:"TEXT NOT NULL DEFAULT ''",input_revision:'INTEGER NOT NULL DEFAULT 1',feedback_revision:'INTEGER NOT NULL DEFAULT 0'},revisions:{input_revision:'INTEGER NOT NULL DEFAULT 1',feedback:"TEXT NOT NULL DEFAULT '{}' "}})){
       const known=this.db.prepare('PRAGMA table_info('+table+')').all().map(c=>c.name);
       for(const [name,type] of Object.entries(columns))if(!known.includes(name))this.db.exec('ALTER TABLE '+table+' ADD COLUMN '+name+' '+type);
     }
     this.db.exec("UPDATE sources SET uid='source-'||sequence WHERE uid=''");
+    this.backfillSearchIndex();
     this.db.prepare('INSERT INTO controllers VALUES(?,?,?)').run(this.instance,process.pid,JSON.stringify(ownProcess));
+  }
+  indexSearch(sessionId,recordType,recordId,title,body,createdAt){
+    this.db.prepare('DELETE FROM search_index WHERE session_id=? AND record_type=? AND record_id=?').run(sessionId,recordType,recordId);
+    this.db.prepare('INSERT INTO search_index(session_id,record_type,record_id,title,body,created_at) VALUES(?,?,?,?,?,?)').run(sessionId,recordType,recordId,title??'',body??'',createdAt??iso());
+  }
+  backfillSearchIndex(){
+    const indexed=this.db.prepare('SELECT count(*) n FROM search_index').get().n;
+    const workspaces=this.db.prepare('SELECT * FROM workspaces').all();
+    if(indexed>0||!workspaces.length)return;
+    this.transaction(()=>{
+      for(const w of workspaces)this.indexSearch(w.id,'objective',w.id,'Objective',w.goal+(w.context?'\n'+w.context:''),w.created_at);
+      for(const s of this.db.prepare('SELECT * FROM sources ORDER BY sequence').all())this.indexSearch(s.session_id,'round',s.uid,'Thinker '+s.thinker+' · Round '+s.round,s.text,s.created_at);
+      const revCounts=new Map();
+      for(const r of this.db.prepare('SELECT * FROM revisions ORDER BY sequence').all()){
+        const n=(revCounts.get(r.session_id)??0)+1;revCounts.set(r.session_id,n);
+        const fb=JSON.parse(r.feedback||'{}'),extra=(fb.findings??[]).map(f=>f.summary).join('\n');
+        this.indexSearch(r.session_id,'note','revision-'+r.sequence,'Tracker notes · Revision '+n,r.markdown+(extra?'\n'+extra:''),r.created_at);
+      }
+      for(const e of this.db.prepare('SELECT * FROM evidence ORDER BY sequence').all()){
+        const p=JSON.parse(e.payload||'{}');
+        this.indexSearch(e.session_id,'evidence',e.uid,(p.status||'')+' · '+(p.provenance||''),(p.text||'')+'\n'+(p.provenance||''),e.created_at);
+      }
+    });
+  }
+  search({query,sessionId,recordType,since,until,limit=20}={}){
+    bounded(query,'search query',500);
+    const fts=sanitizeFtsQuery(query);
+    if(!fts)return {query,total:0,results:[],groups:[]};
+    if(recordType!==undefined&&recordType!==null&&recordType!==''&&!SEARCH_RECORD_TYPES.includes(recordType))throw new Error('Invalid recordType; expected one of '+SEARCH_RECORD_TYPES.join(', '));
+    if(since!==undefined&&since!==null&&since!==''&&!Number.isFinite(Date.parse(since)))throw new Error('Invalid since date');
+    if(until!==undefined&&until!==null&&until!==''&&!Number.isFinite(Date.parse(until)))throw new Error('Invalid until date');
+    const max=Math.max(1,Math.min(50,Number.isInteger(limit)?limit:20));
+    const where=['search_index MATCH ?'],params=[fts];
+    if(sessionId){where.push('search_index.session_id = ?');params.push(sessionId);}
+    if(recordType){where.push('search_index.record_type = ?');params.push(recordType);}
+    if(since){where.push('search_index.created_at >= ?');params.push(new Date(since).toISOString());}
+    if(until){where.push('search_index.created_at <= ?');params.push(new Date(until).toISOString());}
+    params.push(max);
+    const sql="SELECT search_index.session_id, search_index.record_type, search_index.record_id, search_index.title, search_index.created_at, "+
+      "snippet(search_index, 4, '\u0001', '\u0002', '…', 24) AS body_snippet, "+
+      "snippet(search_index, 3, '\u0001', '\u0002', '…', 16) AS title_snippet, "+
+      "bm25(search_index) AS score, workspaces.goal AS session_goal "+
+      "FROM search_index LEFT JOIN workspaces ON workspaces.id = search_index.session_id "+
+      "WHERE "+where.join(' AND ')+" ORDER BY score ASC, search_index.created_at DESC LIMIT ?";
+    const rows=this.db.prepare(sql).all(...params);
+    const results=rows.map(r=>{
+      const rawSnippet=r.body_snippet&&r.body_snippet.includes('\u0001')?r.body_snippet:(r.title_snippet&&r.title_snippet.includes('\u0001')?r.title_snippet:r.body_snippet||r.title||'');
+      return {sessionId:r.session_id,sessionGoal:r.session_goal??'',recordType:r.record_type,recordId:r.record_id,title:r.title,snippet:formatSnippet(rawSnippet),score:r.score,createdAt:r.created_at};
+    });
+    const groupMap=new Map();
+    for(const item of results){
+      let g=groupMap.get(item.sessionId);
+      if(!g){g={sessionId:item.sessionId,sessionGoal:item.sessionGoal,matches:[]};groupMap.set(item.sessionId,g);}
+      g.matches.push(item);
+    }
+    return {query,total:results.length,results,groups:[...groupMap.values()]};
   }
   transaction(fn,readOnly=false){this.db.exec(readOnly?'BEGIN':'BEGIN IMMEDIATE');try{const r=fn();this.db.exec('COMMIT');return r;}catch(e){this.db.exec('ROLLBACK');throw e;}}
   prepare({goal,context='',requestId}){
     bounded(goal,'goal',20000);if(typeof context!=='string'||Buffer.byteLength(context)>500000)throw new Error('Provide bounded project context');bounded(requestId,'requestId',128);
     const old=this.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
     if(old){if(old.goal!==goal||old.context!==context)throw new Error('Request ID was reused with different input');return old.id;}
-    return this.transaction(()=>{const id=randomUUID();this.db.prepare('INSERT INTO workspaces VALUES(?,?,?,?,?)').run(id,requestId,goal,context,iso());this.makePacket(id);return id;});
+    return this.transaction(()=>{const id=randomUUID(),now=iso();this.db.prepare('INSERT INTO workspaces VALUES(?,?,?,?,?)').run(id,requestId,goal,context,now);this.makePacket(id);this.indexSearch(id,'objective',id,'Objective',goal+(context?'\n'+context:''),now);return id;});
   }
   workspace(id){const row=this.db.prepare('SELECT * FROM workspaces WHERE id=?').get(id);if(!row)throw new Error('Unknown workspace');return row;}
   packet(id){this.workspace(id);let p=this.db.prepare('SELECT * FROM packets WHERE session_id=? ORDER BY revision DESC LIMIT 1').get(id);if(!p){this.makePacket(id);p=this.db.prepare('SELECT * FROM packets WHERE session_id=? ORDER BY revision DESC LIMIT 1').get(id);}return {...p,data:JSON.parse(p.data)};}
-  makePacket(id){const w=this.workspace(id),revision=(this.db.prepare('SELECT max(revision) n FROM packets WHERE session_id=?').get(id).n??0)+1;const data={objectiveHash:digest(w.goal),contextHash:digest(w.context),evidence:this.evidence(id).map(e=>({id:e.uid,hash:e.hash,status:e.payload.status,supersedes:e.payload.supersedes??null}))};this.db.prepare('INSERT INTO packets VALUES(?,?,?,?,?)').run(id,revision,JSON.stringify(data),digest(data),iso());return revision;}
-  evidence(id){return this.db.prepare('SELECT * FROM evidence WHERE session_id=? ORDER BY sequence').all(id).map(e=>({...e,payload:JSON.parse(e.payload)}));}
+  makePacket(id){const w=this.workspace(id),revision=(this.db.prepare('SELECT max(revision) n FROM packets WHERE session_id=?').get(id).n??0)+1;const data={objectiveHash:digest(w.goal),contextHash:digest(w.context),evidence:this.evidence(id).map(e=>({id:e.uid,hash:e.hash,status:e.payload.status,supersedes:e.payload.supersedes??null,...(e.assets?.length?{assetHashes:e.assets.map(a=>a.sha256)}:{})}))};this.db.prepare('INSERT INTO packets VALUES(?,?,?,?,?)').run(id,revision,JSON.stringify(data),digest(data),iso());return revision;}
+  assets(id,evidenceUid=null){
+    const rows=evidenceUid?this.db.prepare('SELECT * FROM evidence_assets WHERE session_id=? AND evidence_uid=? ORDER BY rowid').all(id,evidenceUid):this.db.prepare('SELECT * FROM evidence_assets WHERE session_id=? ORDER BY rowid').all(id);
+    return rows.map(a=>({...a,url:'/api/runtime/asset/'+encodeURIComponent(id)+'/'+encodeURIComponent(a.id+'.'+a.ext)}));
+  }
+  readAsset(sessionId,assetFile){
+    const m=/^([a-zA-Z0-9_-]+)\.(png|jpg|webp)$/.exec(assetFile);
+    if(!m)throw new Error('Invalid asset path');
+    const row=this.db.prepare('SELECT * FROM evidence_assets WHERE session_id=? AND id=? AND ext=?').get(sessionId,m[1],m[2]);
+    if(!row)throw new Error('Unknown evidence asset');
+    const filePath=path.join(this.directory,sessionId,'assets',row.id+'.'+row.ext);
+    if(!existsSync(filePath))throw new Error('Evidence asset file missing');
+    return {mimeType:row.mime_type,bytes:readFileSync(filePath),sha256:row.sha256,filename:row.filename};
+  }
+  evidence(id){
+    const allAssets=this.assets(id),byUid=new Map();
+    for(const a of allAssets){const list=byUid.get(a.evidence_uid)??[];list.push(a);byUid.set(a.evidence_uid,list);}
+    return this.db.prepare('SELECT * FROM evidence WHERE session_id=? ORDER BY sequence').all(id).map(e=>{
+      const list=byUid.get(e.uid);
+      return {...e,payload:JSON.parse(e.payload),...(list?.length?{assets:list}:{})};
+    });
+  }
   // batchBytes bounds a tracker batch by source text size; the first pending source is always included.
   inputSnapshot(id,batchLimit=0,batchBytes=Infinity){
     this.packet(id); // Complete any legacy packet initialization before the read transaction.
@@ -60,22 +198,39 @@ export class Store {
       return {packet,evidence,latest,feedbackRevision,batch,through,validSourceIds};
     },true);
   }
-  submitEvidence(id,{requestId,expectedInputRevision,...payload}){
+  submitEvidence(id,{requestId,expectedInputRevision,attachments,...payload}){
     this.workspace(id);
     // Name the field at fault: a caller that guesses a field name (say "evidence" for "text") should learn the right one from the error.
     const fields=['text','provenance','sourceRevision','observedAt','status','supersedes'],unknown=Object.keys(payload).filter(k=>!fields.includes(k));
     if(unknown.length)throw new Error('Unknown evidence field '+unknown.join(', ')+'; evidence fields are text, provenance, sourceRevision, observedAt, status and optional supersedes');
     bounded(requestId,'evidence requestId (a retry key, at most 128 bytes)',128);bounded(payload.text,'evidence text (the measurement or correction itself, at most 100,000 bytes)',100000);bounded(payload.provenance,'provenance (how the evidence was obtained, at most 4,000 bytes)',4000);bounded(payload.sourceRevision,'source revision (the commit, version or build measured, at most 256 bytes)',256);
     if(!['observed','reported','hypothesis','stale'].includes(payload.status)||typeof payload.observedAt!=='string'||!Number.isFinite(Date.parse(payload.observedAt)))throw new Error('Evidence needs status (observed, reported, hypothesis or stale) and observedAt (an ISO time)');
-    const hash=digest(payload);
+    const parsedAssets=parseAttachments(attachments);
+    const storedPayload=parsedAssets.length?{...payload,attachmentHashes:parsedAssets.map(a=>({filename:a.filename,mimeType:a.mimeType,sha256:a.sha256,bytes:a.bytes}))}:payload;
+    const hash=digest(storedPayload);
     return this.transaction(()=>{
       const old=this.db.prepare('SELECT * FROM evidence WHERE session_id=? AND request_id=?').get(id,requestId);
-      if(old){if(!isDeepStrictEqual(JSON.parse(old.payload),JSON.parse(JSON.stringify(payload))))throw new Error('Evidence request ID conflicts with an existing payload');return {evidenceId:old.uid,inputRevision:old.input_revision,hash:old.hash,replayed:true};}
+      if(old){if(!isDeepStrictEqual(JSON.parse(old.payload),JSON.parse(JSON.stringify(storedPayload))))throw new Error('Evidence request ID conflicts with an existing payload');const existingAssets=this.assets(id,old.uid);return {evidenceId:old.uid,inputRevision:old.input_revision,hash:old.hash,replayed:true,...(existingAssets.length?{assets:existingAssets}:{})};}
       const packet=this.packet(id);if(expectedInputRevision!==packet.revision)throw new Error('Stale input revision; current is '+packet.revision);
       const all=this.evidence(id);if(payload.supersedes&&!all.some(e=>e.uid===payload.supersedes))throw new Error('Unknown superseded evidence');
-      if(all.length>=100||all.reduce((n,e)=>n+Buffer.byteLength(JSON.stringify(e.payload)),0)+Buffer.byteLength(JSON.stringify(payload))>250000)throw new Error('Evidence packet capacity reached');
-      const uid='evidence-'+randomUUID(),revision=packet.revision+1;
-      this.db.prepare('INSERT INTO evidence(session_id,uid,request_id,payload,hash,input_revision,created_at) VALUES(?,?,?,?,?,?,?)').run(id,uid,requestId,JSON.stringify(payload),hash,revision,iso());this.makePacket(id);this.audit(id,'controller','evidence',{evidenceId:uid,inputRevision:revision,hash});return {evidenceId:uid,inputRevision:revision,hash,replayed:false};
+      if(all.length>=100||all.reduce((n,e)=>n+Buffer.byteLength(JSON.stringify(e.payload)),0)+Buffer.byteLength(JSON.stringify(storedPayload))>250000)throw new Error('Evidence packet capacity reached');
+      const uid='evidence-'+randomUUID(),revision=packet.revision+1,now=iso();
+      this.db.prepare('INSERT INTO evidence(session_id,uid,request_id,payload,hash,input_revision,created_at) VALUES(?,?,?,?,?,?,?)').run(id,uid,requestId,JSON.stringify(storedPayload),hash,revision,now);
+      const savedAssets=[];
+      if(parsedAssets.length){
+        const assetDir=path.join(this.directory,id,'assets');mkdirSync(assetDir,{recursive:true});
+        for(const a of parsedAssets){
+          const assetId='asset-'+randomUUID().replaceAll('-','');
+          const filePath=path.join(assetDir,assetId+'.'+a.ext);
+          writeFileSync(filePath+'.tmp',a.buffer);renameSync(filePath+'.tmp',filePath);
+          this.db.prepare('INSERT INTO evidence_assets(id,session_id,evidence_uid,filename,mime_type,ext,bytes,sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(assetId,id,uid,a.filename,a.mimeType,a.ext,a.bytes,a.sha256,now);
+          savedAssets.push({id:assetId,session_id:id,evidence_uid:uid,filename:a.filename,mime_type:a.mimeType,ext:a.ext,bytes:a.bytes,sha256:a.sha256,created_at:now,url:'/api/runtime/asset/'+encodeURIComponent(id)+'/'+encodeURIComponent(assetId+'.'+a.ext)});
+        }
+      }
+      this.makePacket(id);
+      this.indexSearch(id,'evidence',uid,payload.status+' · '+payload.provenance,payload.text+'\n'+payload.provenance,now);
+      this.audit(id,'controller','evidence',{evidenceId:uid,inputRevision:revision,hash,...(savedAssets.length?{assetCount:savedAssets.length}:{})});
+      return {evidenceId:uid,inputRevision:revision,hash,replayed:false,...(savedAssets.length?{assets:savedAssets}:{})};
     });
   }
   reserve(id,config){this.workspace(id);this.packet(id);const json=JSON.stringify(config);const r=this.db.prepare("INSERT INTO runs(session_id,config,state,owner_pid,detail,owner_token,epoch) VALUES(?,?,'starting',?,'{}',?,1) ON CONFLICT DO NOTHING").run(id,json,process.pid,this.instance);if(JSON.stringify(this.run(id).config)!==json)throw new Error('Workspace already has a different immutable run configuration.');return r.changes===1;}
@@ -104,7 +259,7 @@ export class Store {
     if(Buffer.byteLength(s.text)>2097152)throw new Error('Published output exceeded the 2 MiB per-turn limit');
     const old=this.db.prepare('SELECT * FROM sources WHERE session_id=? AND event_id=?').get(id,s.turnId);if(old){if(old.text!==s.text)throw new Error('Source identity conflict');return old;}
     if(this.counts(id).bytes+Buffer.byteLength(s.text)>67108864)throw new Error('Workspace source limit reached (64 MiB)');
-    return this.transaction(()=>{const uid='source-'+randomUUID();this.db.prepare('INSERT INTO sources(session_id,event_id,thinker,round,thread_id,turn_id,model,text,created_at,uid,input_revision,feedback_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.turnId,s.thinker,s.round,s.threadId,s.turnId,s.model,s.text,iso(),uid,s.inputRevision??1,s.feedbackRevision??0);if(s.operationId)this.releaseSource(s.operationId);this.audit(id,'thinker','checkpoint',{sourceId:uid,thinker:s.thinker,round:s.round,turnId:s.turnId});return this.db.prepare('SELECT * FROM sources WHERE session_id=? AND uid=?').get(id,uid);});
+    return this.transaction(()=>{const uid='source-'+randomUUID(),now=iso();this.db.prepare('INSERT INTO sources(session_id,event_id,thinker,round,thread_id,turn_id,model,text,created_at,uid,input_revision,feedback_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.turnId,s.thinker,s.round,s.threadId,s.turnId,s.model,s.text,now,uid,s.inputRevision??1,s.feedbackRevision??0);if(s.operationId)this.releaseSource(s.operationId);this.indexSearch(id,'round',uid,'Thinker '+s.thinker+' · Round '+s.round,s.text,now);this.audit(id,'thinker','checkpoint',{sourceId:uid,thinker:s.thinker,round:s.round,turnId:s.turnId});return this.db.prepare('SELECT * FROM sources WHERE session_id=? AND uid=?').get(id,uid);});
   }
   sources(id,after=0,limit=100000){return this.db.prepare('SELECT * FROM sources WHERE session_id=? AND sequence>? ORDER BY sequence LIMIT ?').all(id,after,limit);}
   counts(id,after=0){return this.db.prepare('SELECT count(*) n,coalesce(max(sequence),0) head,coalesce(sum(length(CAST(text AS BLOB))),0) bytes,min(created_at) oldest FROM sources WHERE session_id=? AND sequence>?').get(id,after);}
@@ -149,24 +304,109 @@ export class Store {
     this.validateFeedback(id,feedback,through,inputRevision);
     const refs=new Set([...this.db.prepare('SELECT uid FROM sources WHERE session_id=? AND sequence<=?').all(id,through).map(s=>s.uid),...this.evidence(id).filter(e=>e.input_revision<=inputRevision).map(e=>e.uid)]);
     for(const match of markdown.matchAll(/\]\(#((?:source|evidence)-[\w-]+)\)/g))if(!refs.has(match[1]))throw new Error('Unresolved Markdown citation');
-    this.transaction(()=>{this.db.prepare('INSERT INTO revisions(session_id,through_source,markdown,created_at,input_revision,feedback) VALUES(?,?,?,?,?,?)').run(id,through,markdown,iso(),inputRevision,JSON.stringify(feedback));this.audit(id,'tracker','document',{throughSource:through,inputRevision});});if(exportNow)this.export(id);
+    this.transaction(()=>{
+      const now=iso();
+      const ins=this.db.prepare('INSERT INTO revisions(session_id,through_source,markdown,created_at,input_revision,feedback) VALUES(?,?,?,?,?,?)').run(id,through,markdown,now,inputRevision,JSON.stringify(feedback));
+      const revSeq=Number(ins.lastInsertRowid),revNum=this.head(id).revision;
+      const findingText=(feedback.findings??[]).map(f=>f.summary).join('\n');
+      this.indexSearch(id,'note','revision-'+revSeq,'Tracker notes · Revision '+revNum,markdown+(findingText?'\n'+findingText:''),now);
+      this.audit(id,'tracker','document',{throughSource:through,inputRevision,revisionSequence:revSeq});
+    });if(exportNow)this.export(id);
+  }
+  saveVerifications(id,revisionSequence,items){
+    this.workspace(id);
+    if(!Array.isArray(items))throw new Error('Verifications must be an array');
+    const validated=items.map(item=>{
+      bounded(item.claimId,'claimId',128);
+      if(!VERDICTS.includes(item.verdict))throw new Error('Invalid verdict: '+item.verdict);
+      bounded(item.rationale,'rationale',2000);
+      const citedSources=Array.isArray(item.citedSources)?item.citedSources:[];
+      const citedEvidence=Array.isArray(item.citedEvidence)?item.citedEvidence:[];
+      const claimHash=typeof item.claimHash==='string'&&item.claimHash?item.claimHash:digest({claimId:item.claimId,citedSources,citedEvidence});
+      return {claimId:item.claimId,verdict:item.verdict,rationale:item.rationale,citedSources,citedEvidence,claimHash};
+    });
+    const now=iso();
+    this.transaction(()=>{
+      for(const v of validated){
+        this.db.prepare('INSERT INTO verifications(session_id,revision_sequence,claim_id,verdict,rationale,cited_sources,cited_evidence,claim_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id,revision_sequence,claim_id) DO UPDATE SET verdict=excluded.verdict,rationale=excluded.rationale,cited_sources=excluded.cited_sources,cited_evidence=excluded.cited_evidence,claim_hash=excluded.claim_hash,created_at=excluded.created_at').run(id,revisionSequence,v.claimId,v.verdict,v.rationale,JSON.stringify(v.citedSources),JSON.stringify(v.citedEvidence),v.claimHash,now);
+      }
+      if(validated.length){
+        const summary=Object.fromEntries(VERDICTS.map(k=>[k,validated.filter(v=>v.verdict===k).length]));
+        this.audit(id,'verifier','verified',{revisionSequence,count:validated.length,summary});
+      }
+    });
+    return validated;
+  }
+  verifications(id,revisionSequence=null){
+    const rows=revisionSequence!==null?this.db.prepare('SELECT * FROM verifications WHERE session_id=? AND revision_sequence=? ORDER BY sequence').all(id,revisionSequence):this.db.prepare('SELECT * FROM verifications WHERE session_id=? ORDER BY sequence').all(id);
+    return rows.map(r=>({...r,citedSources:JSON.parse(r.cited_sources),citedEvidence:JSON.parse(r.cited_evidence)}));
+  }
+  latestVerifications(id){
+    const rev=this.latest(id);
+    if(!rev)return [];
+    return this.verifications(id,rev.sequence);
   }
   document(id){
     const w=this.workspace(id),sources=this.sources(id),revisions=this.db.prepare('SELECT * FROM revisions WHERE session_id=? ORDER BY sequence').all(id);if(!sources.length&&!revisions.length)return '';
     const notes=new Map();for(const [i,r] of revisions.entries()){const list=notes.get(r.through_source)??[];list.push('### Tracker notes · Revision '+(i+1)+'\n\n'+r.markdown+'\n');notes.set(r.through_source,list);}
-    return '# Research notebook\n\n## Objective\n\n'+w.goal+'\n\n## Published research\n\n'+sources.map(s=>'<a id="'+s.uid+'"></a>\n### Thinker '+s.thinker+' · Round '+s.round+'\n\n'+s.model+' · '+s.created_at+'\nThread: '+s.thread_id+' · Turn: '+s.turn_id+'\nInput revision: '+s.input_revision+' · Feedback revision: '+s.feedback_revision+'\n\n'+s.text+'\n\n'+(notes.get(s.sequence)??[]).join('\n')).join('\n')+'\n## Evidence record\n\n'+this.evidence(id).map(e=>'<a id="'+e.uid+'"></a>\n### '+e.uid+'\n\n'+e.payload.status+' · '+e.payload.provenance+' · source revision '+e.payload.sourceRevision+' · '+e.payload.observedAt+'\n\n'+e.payload.text+'\n').join('\n');
+    const evidenceMd=this.evidence(id).map(e=>{
+      const imgs=(e.assets??[]).map(a=>'\n!['+a.filename+']('+a.url+')').join('\n');
+      return '<a id="'+e.uid+'"></a>\n### '+e.uid+'\n\n'+e.payload.status+' · '+e.payload.provenance+' · source revision '+e.payload.sourceRevision+' · '+e.payload.observedAt+'\n\n'+e.payload.text+(imgs?'\n'+imgs:'')+'\n';
+    }).join('\n');
+    return '# Research notebook\n\n## Objective\n\n'+w.goal+'\n\n## Published research\n\n'+sources.map(s=>'<a id="'+s.uid+'"></a>\n### Thinker '+s.thinker+' · Round '+s.round+'\n\n'+s.model+' · '+s.created_at+'\nThread: '+s.thread_id+' · Turn: '+s.turn_id+'\nInput revision: '+s.input_revision+' · Feedback revision: '+s.feedback_revision+'\n\n'+s.text+'\n\n'+(notes.get(s.sequence)??[]).join('\n')).join('\n')+'\n## Evidence record\n\n'+evidenceMd;
+  }
+  sections(id){
+    const w=this.workspace(id),sources=this.sources(id),revisions=this.db.prepare('SELECT * FROM revisions WHERE session_id=? ORDER BY sequence').all(id).map(r=>({...r,feedback:JSON.parse(r.feedback)}));
+    const evidence=this.evidence(id),allVerifications=this.verifications(id);
+    const verByRev=new Map();
+    for(const v of allVerifications){const list=verByRev.get(v.revision_sequence)??[];list.push(v);verByRev.set(v.revision_sequence,list);}
+    const notesBySource=new Map();
+    for(const [i,r] of revisions.entries()){const list=notesBySource.get(r.through_source)??[];list.push({index:i+1,rev:r});notesBySource.set(r.through_source,list);}
+    const sections=[];
+    let wordCount=0;
+    const countWords=s=>String(s||'').trim().split(/\s+/).filter(Boolean).length;
+    if(sources.length||revisions.length){
+      const objMd='## Objective\n\n'+w.goal;
+      wordCount+=countWords(w.goal);
+      sections.push({id:'objective',kind:'objective',title:'Objective',subtitle:'',markdown:objMd,hash:digest(objMd),collapsible:false,defaultOpen:true,meta:{}});
+      for(const [si,s] of sources.entries()){
+        const roundMd=s.text;
+        wordCount+=countWords(s.text);
+        const subtitle=s.model+' · '+s.created_at;
+        sections.push({id:s.uid,kind:'round',title:'Round '+s.round+' · Thinker '+s.thinker,subtitle,markdown:roundMd,hash:digest({id:s.uid,text:s.text}),collapsible:true,defaultOpen:si>=sources.length-2,meta:{thinker:s.thinker,round:s.round,model:s.model,createdAt:s.created_at,sequence:s.sequence}});
+        for(const {index,rev} of (notesBySource.get(s.sequence)??[])){
+          wordCount+=countWords(rev.markdown);
+          const revVer=verByRev.get(rev.sequence)??[];
+          const findings=rev.feedback?.findings??[];
+          sections.push({id:'revision-'+rev.sequence,kind:'note',title:'Tracker notes · Revision '+index,subtitle:rev.created_at,markdown:rev.markdown,hash:digest({id:rev.sequence,markdown:rev.markdown,findings,verifications:revVer}),collapsible:true,defaultOpen:index===revisions.length,meta:{revision:index,revisionSequence:rev.sequence,createdAt:rev.created_at,findings,verifications:revVer}});
+        }
+      }
+      for(const e of evidence){
+        const imgs=(e.assets??[]).map(a=>'\n!['+a.filename+']('+a.url+')').join('\n');
+        const evMd=e.payload.status+' · '+e.payload.provenance+' · source revision '+e.payload.sourceRevision+' · '+e.payload.observedAt+'\n\n'+e.payload.text+(imgs?'\n'+imgs:'');
+        wordCount+=countWords(e.payload.text);
+        sections.push({id:e.uid,kind:'evidence',title:'Evidence · '+e.payload.status+' · '+e.payload.provenance,subtitle:e.payload.observedAt,markdown:evMd,hash:digest({id:e.uid,text:evMd,assets:e.assets??[]}),collapsible:true,defaultOpen:true,meta:{status:e.payload.status,provenance:e.payload.provenance,observedAt:e.payload.observedAt,assets:e.assets??[]}});
+      }
+    }
+    const latestRev=revisions.at(-1);
+    const latestVer=latestRev?(verByRev.get(latestRev.sequence)??[]):[];
+    return {revision:revisions.length,sections,wordCount,roundCount:sources.length,feedback:latestRev?.feedback??null,verifications:latestVer,inputRevision:latestRev?.input_revision??0,throughSource:latestRev?.through_source??0,evidence};
   }
   export(id){const dir=path.join(this.directory,id),file=path.join(dir,'research.md'),head=this.head(id);let error=null;try{mkdirSync(dir,{recursive:true});writeFileSync(file+'.tmp',this.document(id));renameSync(file+'.tmp',file);}catch(e){error=e.message;}this.db.prepare('INSERT INTO exports VALUES(?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET source_head=excluded.source_head,revision_head=excluded.revision_head,input_revision=excluded.input_revision,path=excluded.path,error=excluded.error,updated_at=excluded.updated_at').run(id,this.counts(id).head,head.sequence,this.packet(id).revision,file,error,iso());return {path:file,error};}
   sourcePage(id,after=0,limit=5){this.workspace(id);const rows=this.sources(id,after,pageSize(limit)+1);return {items:rows.slice(0,pageSize(limit)),hasMore:rows.length>pageSize(limit),nextCursor:rows.slice(0,pageSize(limit)).at(-1)?.sequence??after};}
   revisionPage(id,after=0,limit=5){this.workspace(id);const rows=this.db.prepare('SELECT * FROM revisions WHERE session_id=? AND sequence>? ORDER BY sequence LIMIT ?').all(id,after,pageSize(limit)+1).map(r=>({...r,feedback:JSON.parse(r.feedback)}));return {items:rows.slice(0,pageSize(limit)),hasMore:rows.length>pageSize(limit),nextCursor:rows.slice(0,pageSize(limit)).at(-1)?.sequence??after};}
-  content(id){this.workspace(id);const r=this.latest(id);return {revision:this.head(id).revision,markdown:this.document(id),feedback:r?.feedback??null,inputRevision:r?.input_revision??0,throughSource:r?.through_source??0,evidence:this.evidence(id)};}
+  content(id){this.workspace(id);const r=this.latest(id);return {revision:this.head(id).revision,markdown:this.document(id),feedback:r?.feedback??null,verifications:this.latestVerifications(id),inputRevision:r?.input_revision??0,throughSource:r?.through_source??0,evidence:this.evidence(id)};}
   snapshot(id,{includeDocument=false,includeDrafts=false}={}){
     const w=this.workspace(id),r=this.run(id),count=this.counts(id),rev=this.db.prepare('SELECT sequence,through_source,input_revision FROM revisions WHERE session_id=? ORDER BY sequence DESC LIMIT 1').get(id),head=this.head(id),packet=this.packet(id);
+    const verHead=this.db.prepare('SELECT count(*) n,coalesce(max(sequence),0) seq FROM verifications WHERE session_id=?').get(id);
     const events=this.db.prepare('SELECT sequence,role,type,created_at FROM audit WHERE session_id=? ORDER BY sequence DESC LIMIT 8').all(id).reverse(),exp=this.db.prepare('SELECT * FROM exports WHERE session_id=?').get(id);
     const detail={...r?.detail};if(!includeDrafts)delete detail.drafts;if(detail.receipts){detail.receiptCount=detail.receipts.length;detail.receipts=detail.receipts.slice(-8);}if(detail.archivedRun)delete detail.archivedRun;
     if(r)detail.recorder=this.recorderStatus(id,detail.recorder);
     if(r)detail.controllerInstance=r.owner_token;
-    return {id,goal:w.goal,revision:head.revision,contentVersion:head.sequence+':'+packet.revision+':'+count.head,inputRevision:packet.revision,eventCount:this.db.prepare('SELECT count(*) n FROM audit WHERE session_id=?').get(id).n,events,state:r?.state??'ready',export:{...exp,fresh:Boolean(exp&&!exp.error&&exp.source_head===count.head&&exp.revision_head===head.sequence&&exp.input_revision===packet.revision)},run:r?{...detail,config:r.config,state:r.state,ownerPid:r.owner_pid,epoch:r.epoch,sourceCount:count.n,sourceBytes:count.bytes,recordedThrough:rev?.through_source??0,recordedCount:this.db.prepare('SELECT count(*) n FROM sources WHERE session_id=? AND sequence<=?').get(id,rev?.through_source??0).n,recordedInputRevision:rev?.input_revision??0}:null,launchRequest:null,...(includeDocument?{document:this.document(id)}:{})};
+    const latestFindings=rev?((JSON.parse(this.db.prepare('SELECT feedback FROM revisions WHERE sequence=?').get(rev.sequence)?.feedback||'{}')).findings??[]).length:0;
+    const latestVerified=rev?this.db.prepare('SELECT count(*) n FROM verifications WHERE session_id=? AND revision_sequence=?').get(id,rev.sequence).n:0;
+    if(r&&!detail.verifier)detail.verifier={status:latestFindings&&latestVerified>=latestFindings?'current':'waiting',verifiedCount:latestVerified,totalCount:latestFindings,error:null};
+    return {id,goal:w.goal,revision:head.revision,contentVersion:head.sequence+':'+packet.revision+':'+count.head+':'+verHead.n+':'+verHead.seq,inputRevision:packet.revision,eventCount:this.db.prepare('SELECT count(*) n FROM audit WHERE session_id=?').get(id).n,events,state:r?.state??'ready',export:{...exp,fresh:Boolean(exp&&!exp.error&&exp.source_head===count.head&&exp.revision_head===head.sequence&&exp.input_revision===packet.revision)},run:r?{...detail,config:r.config,state:r.state,ownerPid:r.owner_pid,epoch:r.epoch,sourceCount:count.n,sourceBytes:count.bytes,recordedThrough:rev?.through_source??0,recordedCount:this.db.prepare('SELECT count(*) n FROM sources WHERE session_id=? AND sequence<=?').get(id,rev?.through_source??0).n,recordedInputRevision:rev?.input_revision??0}:null,launchRequest:null,...(includeDocument?{document:this.document(id)}:{})};
   }
   recover(){for(const r of this.db.prepare('SELECT * FROM runs').all()){
     if(terminalStates.includes(r.state)||(r.owner_token===this.instance&&r.owner_pid===process.pid))continue;
@@ -176,8 +416,15 @@ export class Store {
   }}
   package(id){
     this.packet(id);
-    const payload=this.transaction(()=>({schemaVersion:1,workspace:this.workspace(id),run:this.run(id),sources:this.sources(id),revisions:this.db.prepare('SELECT * FROM revisions WHERE session_id=? ORDER BY sequence').all(id),evidence:this.db.prepare('SELECT * FROM evidence WHERE session_id=? ORDER BY sequence').all(id),packets:this.db.prepare('SELECT * FROM packets WHERE session_id=? ORDER BY revision').all(id),audit:this.db.prepare('SELECT * FROM audit WHERE session_id=? ORDER BY sequence').all(id),markdown:this.document(id)}));
-    const manifest=Object.fromEntries(Object.entries(payload).map(([k,v])=>[k,digest(v)])),bundle={format:'goal-loop-research-package-v1',manifest,payload},dir=path.join(this.directory,id);Store.verifyPackage(bundle);mkdirSync(dir,{recursive:true});const file=path.join(dir,'research.goal-loop.json');writeFileSync(file+'.tmp',JSON.stringify(bundle,null,2));renameSync(file+'.tmp',file);return {path:file,hash:digest(bundle),sourceCount:payload.sources.length,revisionCount:payload.revisions.length};
+    const payload=this.transaction(()=>{
+      const rawAssets=this.db.prepare('SELECT * FROM evidence_assets WHERE session_id=? ORDER BY rowid').all(id).map(a=>{
+        const filePath=path.join(this.directory,id,'assets',a.id+'.'+a.ext);
+        const dataBase64=existsSync(filePath)?readFileSync(filePath).toString('base64'):null;
+        return {...a,dataBase64};
+      });
+      return {schemaVersion:1,workspace:this.workspace(id),run:this.run(id),sources:this.sources(id),revisions:this.db.prepare('SELECT * FROM revisions WHERE session_id=? ORDER BY sequence').all(id),evidence:this.db.prepare('SELECT * FROM evidence WHERE session_id=? ORDER BY sequence').all(id),packets:this.db.prepare('SELECT * FROM packets WHERE session_id=? ORDER BY revision').all(id),verifications:this.db.prepare('SELECT * FROM verifications WHERE session_id=? ORDER BY sequence').all(id),assets:rawAssets,audit:this.db.prepare('SELECT * FROM audit WHERE session_id=? ORDER BY sequence').all(id),markdown:this.document(id)};
+    });
+    const manifest=Object.fromEntries(Object.entries(payload).map(([k,v])=>[k,digest(v)])),bundle={format:'goal-loop-research-package-v1',manifest,payload},dir=path.join(this.directory,id);Store.verifyPackage(bundle);mkdirSync(dir,{recursive:true});const file=path.join(dir,'research.goal-loop.json');writeFileSync(file+'.tmp',JSON.stringify(bundle,null,2));renameSync(file+'.tmp',file);return {path:file,hash:digest(bundle),sourceCount:payload.sources.length,revisionCount:payload.revisions.length,verificationCount:payload.verifications.length,assetCount:payload.assets.length};
   }
   static verifyPackage(bundle){
     if(bundle?.format!=='goal-loop-research-package-v1'||!bundle.payload||bundle.payload.schemaVersion!==1)throw new Error('Unsupported research package');
@@ -186,17 +433,52 @@ export class Store {
     for(const e of p.evidence)if(digest(JSON.parse(e.payload))!==e.hash)throw new Error('Evidence hash mismatch');
     for(const packet of p.packets)if(digest(JSON.parse(packet.data))!==packet.hash)throw new Error('Packet hash mismatch');
     for(const r of p.revisions){if(!p.sources.some(s=>s.sequence===r.through_source)||!p.packets.some(x=>x.revision===r.input_revision))throw new Error('Unresolved package coverage');const f=JSON.parse(r.feedback);for(const item of [...(f.findings??[]),...(f.questions??[])])if(item.sourceIds.some(x=>!sourceIds.has(x))||item.evidenceIds.some(x=>!evidenceIds.has(x)))throw new Error('Unresolved package citation');}
-    return {valid:true,hash:digest(bundle),sources:p.sources.length,revisions:p.revisions.length};
+    if(Array.isArray(p.verifications)){
+      const revSeqs=new Set(p.revisions.map(r=>r.sequence));
+      for(const v of p.verifications){if(!VERDICTS.includes(v.verdict)||!revSeqs.has(v.revision_sequence))throw new Error('Invalid package verification record');}
+    }
+    if(Array.isArray(p.assets)){
+      for(const a of p.assets){
+        if(!evidenceIds.has(a.evidence_uid))throw new Error('Unresolved package asset evidence');
+        if(typeof a.dataBase64==='string'){const buf=Buffer.from(a.dataBase64,'base64');if(digestBuffer(buf)!==a.sha256)throw new Error('Asset hash mismatch: '+a.id);}
+      }
+    }
+    return {valid:true,hash:digest(bundle),sources:p.sources.length,revisions:p.revisions.length,verifications:(p.verifications??[]).length,assets:(p.assets??[]).length};
   }
   restore(bundle,requestId){
     const verified=Store.verifyPackage(bundle);bounded(requestId,'restore requestId',128);const old=this.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);if(old){if(this.run(old.id)?.detail?.packageHash!==verified.hash)throw new Error('Restore request ID conflict');return {id:old.id,replayed:true,...verified};}
     const id=randomUUID(),p=bundle.payload;
     this.transaction(()=>{
-      this.db.prepare('INSERT INTO workspaces VALUES(?,?,?,?,?)').run(id,requestId,p.workspace.goal,p.workspace.context,iso());
+      const now=iso();
+      this.db.prepare('INSERT INTO workspaces VALUES(?,?,?,?,?)').run(id,requestId,p.workspace.goal,p.workspace.context,now);
+      this.indexSearch(id,'objective',id,'Objective',p.workspace.goal+(p.workspace.context?'\n'+p.workspace.context:''),now);
       for(const packet of p.packets)this.db.prepare('INSERT INTO packets VALUES(?,?,?,?,?)').run(id,packet.revision,packet.data,packet.hash,packet.created_at);
-      for(const e of p.evidence)this.db.prepare('INSERT INTO evidence(session_id,uid,request_id,payload,hash,input_revision,created_at) VALUES(?,?,?,?,?,?,?)').run(id,e.uid,e.request_id,e.payload,e.hash,e.input_revision,e.created_at);
-      const map=new Map();for(const s of p.sources){const r=this.db.prepare('INSERT INTO sources(session_id,event_id,thinker,round,thread_id,turn_id,model,text,created_at,uid,input_revision,feedback_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.event_id,s.thinker,s.round,s.thread_id,s.turn_id,s.model,s.text,s.created_at,s.uid,s.input_revision,s.feedback_revision);map.set(s.sequence,Number(r.lastInsertRowid));}
-      for(const r of p.revisions)this.db.prepare('INSERT INTO revisions(session_id,through_source,markdown,created_at,input_revision,feedback) VALUES(?,?,?,?,?,?)').run(id,map.get(r.through_source),r.markdown,r.created_at,r.input_revision,r.feedback);
+      for(const e of p.evidence){
+        this.db.prepare('INSERT INTO evidence(session_id,uid,request_id,payload,hash,input_revision,created_at) VALUES(?,?,?,?,?,?,?)').run(id,e.uid,e.request_id,e.payload,e.hash,e.input_revision,e.created_at);
+        const ep=JSON.parse(e.payload||'{}');
+        this.indexSearch(id,'evidence',e.uid,(ep.status||'')+' · '+(ep.provenance||''),(ep.text||'')+'\n'+(ep.provenance||''),e.created_at);
+      }
+      if(Array.isArray(p.assets)&&p.assets.length){
+        const assetDir=path.join(this.directory,id,'assets');mkdirSync(assetDir,{recursive:true});
+        for(const a of p.assets){
+          if(typeof a.dataBase64==='string'){const fp=path.join(assetDir,a.id+'.'+a.ext);writeFileSync(fp+'.tmp',Buffer.from(a.dataBase64,'base64'));renameSync(fp+'.tmp',fp);}
+          this.db.prepare('INSERT INTO evidence_assets(id,session_id,evidence_uid,filename,mime_type,ext,bytes,sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(a.id,id,a.evidence_uid,a.filename,a.mime_type,a.ext,a.bytes,a.sha256,a.created_at);
+        }
+      }
+      const map=new Map();for(const s of p.sources){const r=this.db.prepare('INSERT INTO sources(session_id,event_id,thinker,round,thread_id,turn_id,model,text,created_at,uid,input_revision,feedback_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.event_id,s.thinker,s.round,s.thread_id,s.turn_id,s.model,s.text,s.created_at,s.uid,s.input_revision,s.feedback_revision);map.set(s.sequence,Number(r.lastInsertRowid));this.indexSearch(id,'round',s.uid,'Thinker '+s.thinker+' · Round '+s.round,s.text,s.created_at);}
+      const revMap=new Map();
+      for(const [ri,r] of p.revisions.entries()){
+        const ins=this.db.prepare('INSERT INTO revisions(session_id,through_source,markdown,created_at,input_revision,feedback) VALUES(?,?,?,?,?,?)').run(id,map.get(r.through_source),r.markdown,r.created_at,r.input_revision,r.feedback);
+        const newSeq=Number(ins.lastInsertRowid);revMap.set(r.sequence,newSeq);
+        const fb=JSON.parse(r.feedback||'{}'),extra=(fb.findings??[]).map(f=>f.summary).join('\n');
+        this.indexSearch(id,'note','revision-'+newSeq,'Tracker notes · Revision '+(ri+1),r.markdown+(extra?'\n'+extra:''),r.created_at);
+      }
+      if(Array.isArray(p.verifications)){
+        for(const v of p.verifications){
+          const newRevSeq=revMap.get(v.revision_sequence);
+          if(newRevSeq)this.db.prepare('INSERT INTO verifications(session_id,revision_sequence,claim_id,verdict,rationale,cited_sources,cited_evidence,claim_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(id,newRevSeq,v.claim_id,v.verdict,v.rationale,v.cited_sources,v.cited_evidence,v.claim_hash,v.created_at);
+        }
+      }
       for(const a of p.audit)this.db.prepare('INSERT INTO audit(session_id,role,type,data,created_at) VALUES(?,?,?,?,?)').run(id,a.role,a.type,a.data,a.created_at);
       this.db.prepare("INSERT INTO runs(session_id,config,state,owner_pid,detail,owner_token,epoch) VALUES(?,?,'restored',?,?,?,1)").run(id,JSON.stringify(p.run?.config??{}),process.pid,JSON.stringify({originalSessionId:p.workspace.id,packageHash:verified.hash,archivedRun:p.run?.detail,termination:{status:'confirmed',basis:'offline restoration; no inference admitted'}}),this.instance);this.audit(id,'controller','restored',{packageHash:verified.hash});
     });this.export(id);return {id,replayed:false,...verified};

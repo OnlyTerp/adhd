@@ -148,15 +148,102 @@ body[data-state=running] .handoff::before{background:linear-gradient(180deg,tran
 
 /* ── Document ───────────────────────────────────────────── */
 .document{min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden;background:var(--glass-strong);animation:rise .7s .04s var(--ease) both}
-.doc-toolbar{display:flex;align-items:center;gap:12px;min-height:54px;padding:8px 10px 8px 16px;border-bottom:1px solid var(--edge)}
-.doc-tab{display:flex;align-items:center;gap:9px;font-weight:600;font-size:14px;white-space:nowrap}
+.doc-toolbar{display:flex;align-items:center;gap:10px;min-height:54px;padding:8px 10px 8px 16px;border-bottom:1px solid var(--edge)}
+.doc-tab{display:flex;align-items:center;gap:9px;font-weight:600;font-size:14px;white-space:nowrap;flex:none}
 .doc-tab svg{width:17px;height:17px;color:var(--accent)}
-.doc-tabs{position:relative;display:flex;gap:2px;padding:3px;border-radius:11px;background:var(--hover);margin-left:6px;overflow-x:auto;scrollbar-width:none}
+.doc-tabs{position:relative;display:flex;gap:2px;padding:3px;border-radius:11px;background:var(--hover);margin-left:4px;overflow-x:auto;scrollbar-width:none;min-width:0;flex:0 1 auto}
 .doc-tabs[hidden]{display:none}
-.doc-tabs [role=tab]{position:relative;z-index:1;height:28px;padding:0 12px;border-radius:8px;font-size:13px;color:var(--text-2);white-space:nowrap;transition:color .2s var(--ease),background .25s var(--ease),box-shadow .25s var(--ease)}
+.doc-tabs [role=tab]{position:relative;z-index:1;height:28px;padding:0 11px;border-radius:8px;font-size:13px;color:var(--text-2);white-space:nowrap;transition:color .2s var(--ease),background .25s var(--ease),box-shadow .25s var(--ease)}
 .doc-tabs [role=tab]:hover{color:var(--text)}
 .doc-tabs [role=tab][aria-selected=true]{color:var(--text);background:var(--glass-strong);box-shadow:0 1px 3px rgba(0,0,0,.18),0 0 0 1px var(--edge)}
-.doc-actions{margin-left:auto;display:flex;gap:4px}
+.doc-actions{margin-left:auto;display:flex;align-items:center;gap:6px;flex:none}
+.native-only{display:none!important}
+body.native .native-only{display:flex!important}
+body.native .agent.native-only{display:grid!important}
+.doc-search{position:relative;align-items:center}
+.doc-search svg{position:absolute;left:10px;width:14px;height:14px;color:var(--text-3);pointer-events:none}
+.doc-search input{width:clamp(148px,15vw,210px);height:31px;padding:0 12px 0 30px;border-radius:999px;border:1px solid var(--edge);background:var(--glass-soft);color:var(--text);font-size:12.5px;transition:border-color .2s,box-shadow .2s,width .2s}
+.doc-search input::placeholder{color:var(--text-3)}
+.doc-search input:focus{outline:none;border-color:var(--accent-line);box-shadow:0 0 0 3px var(--accent-soft)}
+.search-panel{border-bottom:1px solid var(--edge);background:var(--paper);max-height:48vh;overflow:auto;padding:12px 18px 16px;animation:reveal .2s var(--ease) both}
+.search-panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.search-filters{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.search-filter{height:26px;padding:0 10px;border-radius:999px;font-size:12px;color:var(--paper-2);background:var(--code);border:1px solid var(--rule);transition:background .15s,color .15s,border-color .15s}
+.search-filter:hover{color:var(--paper-text);background:var(--hover)}
+.search-filter[aria-pressed=true]{color:var(--accent);border-color:var(--accent-line);background:var(--accent-soft)}
+.search-close{height:26px;padding:0 10px;border-radius:8px;font-size:12px;color:var(--paper-3);border:1px solid var(--rule)}
+.search-close:hover{background:var(--hover);color:var(--paper-text)}
+.search-group{margin-top:10px;padding-top:10px;border-top:1px solid var(--rule)}
+.search-group:first-of-type{margin-top:4px;padding-top:0;border-top:0}
+.search-group-title{font-size:12px;font-weight:600;color:var(--paper-2);margin-bottom:6px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.search-group-badge{font-size:11px;font-weight:500;color:var(--paper-3)}
+.search-hit{display:block;width:100%;text-align:left;padding:8px 11px;margin-bottom:5px;border-radius:10px;background:var(--code);border:1px solid transparent;transition:border-color .15s,background .15s}
+.search-hit:hover{border-color:var(--edge-hi);background:var(--hover)}
+.search-hit-meta{display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--paper-3);margin-bottom:3px}
+.search-type-pill{padding:1px 7px;border-radius:999px;background:var(--glass-soft);border:1px solid var(--rule);font-size:10.5px;text-transform:capitalize;color:var(--paper-2)}
+.search-hit-snippet{font-size:13px;line-height:1.5;color:var(--paper-text)}
+.search-hit-snippet mark{background:var(--accent-soft);color:var(--accent);padding:0 2px;border-radius:3px}
+.search-empty{font-size:13px;color:var(--paper-3);padding:8px 0}
+
+/* Collapsible notebook sections */
+.nb-section{margin:0 0 18px;border:1px solid var(--rule);border-radius:14px;background:color-mix(in srgb,var(--code) 55%,transparent);overflow:hidden;transition:border-color .2s}
+.nb-section[data-kind=objective]{border:0;background:transparent;border-radius:0;margin:0 0 22px}
+.nb-section[data-kind=objective] .nb-section-body{padding:0}
+.nb-section-toggle{width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 16px;text-align:left;font-size:12px;font-weight:550;color:var(--paper-3);transition:background .15s,color .15s}
+.nb-section-toggle:hover{background:var(--hover);color:var(--paper-text)}
+.nb-section-toggle svg{width:14px;height:14px;flex:none;transition:transform .2s var(--ease)}
+.nb-section.is-collapsed .nb-section-toggle svg{transform:rotate(-90deg)}
+.nb-section-body{padding:4px 18px 16px}
+.nb-section.is-collapsed .nb-section-body{display:none}
+.nb-section-findings{margin-top:14px;padding-top:12px;border-top:1px solid var(--rule);display:grid;gap:10px}
+.nb-section-findings-title{font-size:11.5px;font-weight:600;letter-spacing:.03em;text-transform:uppercase;color:var(--paper-3)}
+.nb-section-highlight{border-color:var(--accent-line)!important;box-shadow:0 0 0 3px var(--accent-soft)}
+
+/* Inline verification badges & rationale popovers */
+.claim-row{font-size:13.5px;line-height:1.6;color:var(--paper-text);padding:10px 13px;border-radius:10px;background:var(--code);border:1px solid var(--rule)}
+.claim-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.claim-kind{font-weight:650;color:var(--paper-text)}
+.verify-badge{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 9px;border-radius:999px;font-size:11.5px;font-weight:550;border:1px solid var(--rule);background:var(--code);color:var(--paper-2);vertical-align:middle;transition:filter .15s,transform .15s}
+.verify-badge:hover{filter:brightness(1.12)}
+.verify-badge::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.verify-badge[data-verdict=supported]{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 35%,transparent);background:color-mix(in srgb,var(--ok) 12%,transparent)}
+.verify-badge[data-verdict=unsupported]{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 38%,transparent);background:color-mix(in srgb,var(--warn) 12%,transparent)}
+.verify-badge[data-verdict=contradicted]{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,transparent);background:color-mix(in srgb,var(--bad) 12%,transparent)}
+.verify-badge[data-verdict=unverified]{color:var(--paper-3);border-color:var(--rule);background:var(--code)}
+.verify-popover{margin-top:8px;padding:10px 13px;border-radius:10px;background:var(--paper);border:1px solid var(--edge);box-shadow:0 8px 24px -10px rgba(0,0,0,.45);font-size:12.5px;line-height:1.55;color:var(--paper-2);animation:reveal .2s var(--ease) both}
+.verify-popover[data-verdict=supported]{border-color:color-mix(in srgb,var(--ok) 35%,transparent)}
+.verify-popover[data-verdict=unsupported]{border-color:color-mix(in srgb,var(--warn) 38%,transparent)}
+.verify-popover[data-verdict=contradicted]{border-color:color-mix(in srgb,var(--bad) 40%,transparent)}
+.verify-popover-label{font-weight:600;color:var(--paper-text);margin-right:4px}
+.verify-popover[data-verdict=unsupported] .verify-popover-label{color:var(--warn)}
+.verify-popover[data-verdict=contradicted] .verify-popover-label{color:var(--bad)}
+.verify-popover[data-verdict=supported] .verify-popover-label{color:var(--ok)}
+.verify-popover-links{display:inline-flex;flex-wrap:wrap;gap:6px;margin-left:6px}
+.verify-popover-links a{color:var(--ok);text-decoration:underline;text-underline-offset:2px;border:0!important;background:none!important;padding:0!important;font-size:12px}
+
+/* Sandboxed local visuals (Vega-Lite, Mermaid, local evidence images) */
+.nb-visual{margin:16px 0;padding:14px 16px;border-radius:13px;background:color-mix(in srgb,var(--bg) 55%,var(--paper));border:1px solid var(--rule);overflow-x:auto}
+.nb-visual-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+.nb-visual-title{font-size:12.5px;font-weight:600;color:var(--paper-text)}
+.nb-visual-legend{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:11.5px;color:var(--paper-2)}
+.nb-legend-item{display:inline-flex;align-items:center;gap:6px}
+.nb-chart-svg{display:block;width:100%;height:auto;max-height:360px}
+.nb-chart-grid line{stroke:var(--rule);stroke-width:1}
+.nb-chart-axes line{stroke:var(--edge-hi);stroke-width:1}
+.nb-chart-axis-text text{fill:var(--paper-3);font-size:10.5px;font-variant-numeric:tabular-nums;font-family:var(--font)}
+.nb-mermaid-node{fill:var(--code);stroke:var(--edge-hi);stroke-width:1.2}
+.nb-mermaid-text{fill:var(--paper-text);font-size:11.5px;font-family:var(--font)}
+.nb-mermaid-edge{stroke:var(--paper-3);stroke-width:1.5}
+.nb-mermaid-lifeline{stroke:var(--rule);stroke-width:1.2}
+.nb-mermaid-arrow{fill:var(--paper-3)}
+.nb-mermaid-label-bg{fill:var(--paper);stroke:var(--rule);stroke-width:1}
+.nb-mermaid-edge-label{fill:var(--paper-2);font-size:10.5px;font-family:var(--font)}
+.nb-evidence-img{text-align:center}
+.nb-evidence-img img{max-width:100%;height:auto;max-height:420px;border-radius:9px;border:1px solid var(--rule);display:block;margin:0 auto}
+.nb-evidence-img figcaption{margin-top:8px;font-size:12px;color:var(--paper-3)}
+.nb-visual-error{margin:-10px 0 16px;font-size:12px;color:var(--warn)}
+.evidence-thumbs{display:flex;flex-wrap:wrap;gap:10px;margin:10px 0}
+.evidence-thumbs img{max-width:220px;max-height:160px;border-radius:8px;border:1px solid var(--rule);object-fit:contain;background:var(--bg)}
 .doc-actions button{height:32px;padding:0 11px;border-radius:9px;font-size:13px;color:var(--text-2);display:inline-flex;align-items:center;gap:6px;transition:background .2s,color .2s}
 .doc-actions button:hover:not(:disabled){background:var(--hover);color:var(--text)}
 .doc-actions button:disabled{opacity:.35}
@@ -394,10 +481,11 @@ dialog .small{font-size:13px;color:var(--text-3)}
     <div class="objective-foot"><button id="start" class="primary">Start preview <span>↗</span></button><span id="mode-label" class="hint">Connection not verified</span></div>
   </section>
   <section class="card glass team" aria-label="The team">
-    <div class="card-label">The team <span class="count">2</span></div>
+    <div class="card-label">The team <span class="count" id="team-count">2</span></div>
     <div class="agent" id="thinker"><span class="avatar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0-3.5 10.9V16h7v-2.1A6 6 0 0 0 12 3Z"/><path d="M9.5 19h5M10.5 21.5h3"/></svg></span><div><div class="agent-name">Thinker <span class="agent-role">explores</span></div><div class="agent-model" id="thinker-model">Deep reasoning, no tool calls</div><div class="agent-status"><i></i><span id="thinker-status">Ready to explore</span></div></div></div>
     <div class="handoff" aria-hidden="true"><span>published rounds</span></div>
     <div class="agent" id="tracker"><span class="avatar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9.5 13h6M9.5 16.5h4"/></svg></span><div><div class="agent-name">Tracker <span class="agent-role">records</span></div><div class="agent-model" id="tracker-model">Builds the living document</div><div class="agent-status"><i></i><span id="tracker-status">Waiting for a checkpoint</span></div></div></div>
+    <div class="agent native-only" id="verifier"><span class="avatar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg></span><div><div class="agent-name">Verifier <span class="agent-role">checks claims</span></div><div class="agent-status"><i></i><span id="verifier-status">Waiting for findings</span></div></div></div>
     <p class="boundary">Published output only. Hidden reasoning is never exposed.</p>
   </section>
 </aside>
@@ -410,9 +498,10 @@ dialog .small{font-size:13px;color:var(--text-3)}
       <button role="tab" id="tab-sources" data-pane="sources" aria-controls="pane-sources" aria-selected="false" tabindex="-1">Sources</button>
       <button role="tab" id="tab-history" data-pane="history" aria-controls="pane-history" aria-selected="false" tabindex="-1">History</button>
     </div>
-    <div class="doc-actions"><button id="export" title="Download Markdown"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 20h14"/></svg>Export</button><button id="reset" title="Reset this preview">Reset</button></div>
+    <div class="doc-actions"><div class="doc-search native-only" id="studio-search-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35"/></svg><input id="studio-search" type="search" placeholder="Search all sessions..." aria-label="Search all sessions" autocomplete="off"></div><button id="export" title="Download Markdown"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 20h14"/></svg>Export</button><button id="reset" title="Reset this preview">Reset</button></div>
   </div>
   <div class="banner" id="banner" role="alert" hidden><span id="banner-text"></span><button id="banner-action" type="button" hidden>Try again</button></div>
+  <div class="search-panel" id="search-panel" hidden role="region" aria-label="Cross-session search results"></div>
   <div class="paper" id="paper" tabindex="0" aria-label="Scrollable research document">
     <div class="pane" id="pane-synthesis" role="tabpanel" aria-labelledby="tab-synthesis">
       <div class="paper-meta"><span>Research note</span><span id="revision">Draft</span></div>
