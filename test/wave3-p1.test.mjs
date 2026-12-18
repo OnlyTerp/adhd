@@ -814,11 +814,15 @@ test('422a8f5e: bounded run reopens thinking when drain verifier discovers an un
         setTimeout(()=>{
           if(this.closed)return;
           const srcs=store.sources(id);
+          const firstSrc=srcs[0];
           const latestSrc=srcs.at(-1);
           const corrected=latestSrc.text.includes('500ms');
+          // Retain original contradicted claim UNCHANGED alongside the new correction (lossless additive ledger!)
+          const findings=[{id:'c-wrong',kind:'new',summary:'Latency is 5ms.',sourceIds:[firstSrc.uid],evidenceIds:[]}];
+          if(corrected)findings.push({id:'c-fixed',kind:'correction',summary:'Latency is 500ms.',sourceIds:[latestSrc.uid],evidenceIds:[]});
           this.complete(turn,JSON.stringify({
             markdown:'## Notes\n\n'+(corrected?'Corrected to 500ms.':'Claimed 5ms.'),
-            feedback:{findings:[{id:corrected?'c-fixed':'c-wrong',kind:'new',summary:corrected?'Latency is 500ms.':'Latency is 5ms.',sourceIds:[latestSrc.uid],evidenceIds:[]}],questions:[],nextDirections:[]}
+            feedback:{findings,questions:[],nextDirections:[]}
           }));
         },20);
       }else if(turn.isVerifier){
@@ -846,16 +850,16 @@ test('422a8f5e: bounded run reopens thinking when drain verifier discovers an un
   const id=store.prepare({goal:'Reopen bounded run on drain-discovered contradiction',context:'ctx',requestId:'w3-drain-1'});
   t.after(async()=>{await runtime.close();store.close();rmSync(dir,{recursive:true,force:true});});
 
-  runtime.start(id,{thinkers:[{modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],maxRounds:6,maxMinutes:1});
+  runtime.start(id,{thinkers:[{modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],maxRounds:12,maxMinutes:1});
   await runtime.runs.get(id).task;
   const st=runtime.status(id);
   assert.equal(st.state,'completed');
-  assert.ok(thinkerPrompts.length>=4,'thinker must reopen after rounds 1-2 drain discovers contradiction');
+  assert.equal(thinkerPrompts.length,4,'thinker must reopen once after drain discovers contradiction, then finish on round 4 even when tracker keeps unchanged c-wrong beside c-fixed');
   assert.match(thinkerPrompts[2],/c-wrong/);
   assert.match(thinkerPrompts[2],/contradicted/);
   assert.ok(verifierCalls>=2);
   const reopenAudit=store.db.prepare("SELECT count(*) n FROM audit WHERE session_id=? AND type='reopened_for_contradiction'").get(id).n;
-  assert.equal(reopenAudit,1);
+  assert.equal(reopenAudit,1,'cached copied verdict for unchanged c-wrong must NOT trigger repeated reopens');
 });
 
 test('09610226: trust-ranked search never omits a verified match behind >50 unverified hits and concurrent backfill creates zero duplicates',t=>{

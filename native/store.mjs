@@ -405,7 +405,7 @@ export class Store {
       const through=batch.at(-1)?.sequence??latest?.through_source??0;
       const validSourceIds=batchLimit?this.db.prepare('SELECT uid FROM sources WHERE session_id=? AND sequence<=?').all(id,through).map(s=>s.uid):[];
       const verifications=this.effectiveVerifications(id);
-      const verificationSequence=verifications.reduce((max,v)=>Math.max(max,v.sequence),0);
+      const verificationSequence=verifications.reduce((max,v)=>Math.max(max,v.eventSequence??v.sequence),0);
       return {packet,evidence,latest,feedbackRevision,batch,through,validSourceIds,verifications,verificationSequence};
     },true);
   }
@@ -567,10 +567,11 @@ export class Store {
     for(const v of this.verifications(id)){
       const prev=latestByClaim.get(v.claim_id);
       if(!prev||v.revision_sequence>prev.revision_sequence||(v.revision_sequence===prev.revision_sequence&&v.sequence>=prev.sequence)){
-        latestByClaim.set(v.claim_id,v);
+        const sameOutcome=Boolean(prev&&prev.claim_hash===v.claim_hash&&prev.verdict===v.verdict&&prev.rationale===v.rationale);
+        latestByClaim.set(v.claim_id,{...v,eventSequence:sameOutcome?prev.eventSequence:v.sequence});
       }
     }
-    return [...latestByClaim.values()].sort((a,b)=>a.sequence-b.sequence);
+    return [...latestByClaim.values()].sort((a,b)=>a.eventSequence-b.eventSequence);
   }
   latestVerifications(id){
     const rev=this.latest(id);
