@@ -707,3 +707,206 @@ test('09610226: FTS5 search includes verdict & citation lineage, demotes contrad
   assert.equal(pkgTxReadOnly,true,'package() must use a read-only snapshot transaction, not a write lock');
   assert.equal(pkgInfo.assetCount,1,'package() exported asset cleanly without holding SQLite write lock');
 });
+
+// -----------------------------------------------------------------------------
+// Devin Review Hardening Controls (Billing guard on rebind, unconfirmed Codex close,
+// drain-discovered contradiction reopen, exact trust-ranked FTS5 prefix, concurrent backfill)
+// -----------------------------------------------------------------------------
+test('60579440: replacement Codex host with exhausted or unreadable plan never reaches turn/start when allowCredits is false',async t=>{
+  const dir=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'adhd-w3-rebind-cap-'));
+  const store=new Store(dir);
+  let codexInstances=0,secondHostTurns=0;
+  class ExhaustedOnRebindCodexHost extends EventEmitter{
+    constructor(){super();this.instance=++codexInstances;this.closed=false;this.threads=[];}
+    async initialize(){this.account={type:'chatgpt',instance:this.instance};return this;}
+    validate(){}
+    catalog(){return {source:'fake codex #'+this.instance,capabilities:{},models:[{id:'gpt-6.1-terra',speeds:[{id:'priority'}],efforts:['max']}]};}
+    async thread(choice){
+      if(this.closed)throw new Error('Codex host is disconnected');
+      const a={threadId:`rc-${this.instance}-${this.threads.length}`,model:choice.modelId,modelProvider:'openai',serviceTier:choice.speedId,reasoningEffort:choice.reasoning};
+      this.threads.push(a);return a;
+    }
+    async request(method){
+      if(this.closed)throw new Error('Codex host is disconnected');
+      if(method==='account/rateLimits/read'){
+        // Instance #1 has healthy plan (10%); replacement Instance #2 is exhausted (100%)!
+        if(this.instance===1)return {rateLimits:{limitId:'codex',primary:{usedPercent:10}},ordinaryUsageAllowed:true};
+        return {rateLimits:{limitId:'codex',primary:{usedPercent:100}},ordinaryUsageAllowed:false};
+      }
+      if(method==='turn/interrupt')return {};
+      if(this.instance===1){
+        setImmediate(()=>{this.closed=true;this.emit('disconnect',new Error('Codex disconnected before plan exhaustion'));});
+        return {turn:{id:'rc-t1',status:'inProgress'}};
+      }
+      secondHostTurns++;
+      throw new Error('turn/start must never be called on exhausted replacement Codex host');
+    }
+    async release(){}
+    async close(){this.closed=true;return {confirmed:true};}
+  }
+  const runtime=new Runtime(store,{
+    clientFactory:o=>new HostRouter({
+      ...o,
+      codexFactory:()=>new ExhaustedOnRebindCodexHost(),
+      claudeFactory:o2=>new ClaudeHost({...o2,exe:process.execPath,exeArgs:[fakeClaude]})
+    })
+  });
+  const id=store.prepare({goal:'Never spend purchased credits on Codex recovery',context:'ctx',requestId:'w3-rebind-cap'});
+  t.after(async()=>{await runtime.close();store.close();rmSync(dir,{recursive:true,force:true});});
+
+  runtime.start(id,{thinkers:[opus],tracker:terra,verifier:terra,continuous:true,allowCredits:false,recorderRetries:1});
+  // Wait for instance #1 disconnect + automatic retry hitting instance #2 plan check -> recorder blocked with usage limit error!
+  await untilReal(()=>codexInstances>=2&&runtime.status(id).run?.recorder?.status==='blocked');
+  const st=runtime.status(id);
+  assert.match(st.run.recorder.error||'',/usage limit reached|purchased credits/i);
+  assert.equal(secondHostTurns,0,'exhausted replacement Codex host must NEVER reach turn/start');
+  await runtime.control(id,'stop');
+});
+
+test('60579440: HostRouter retains unconfirmed disconnected Codex shutdown and refuses premature replacement or false confirmation',async t=>{
+  let codexInstances=0;
+  class StubbornCodexHost extends EventEmitter{
+    constructor(){super();this.instance=++codexInstances;this.closed=false;}
+    async initialize(){this.account={type:'chatgpt'};return this;}
+    validate(){}
+    catalog(){return {source:'stubborn codex',capabilities:{},models:[{id:'gpt-6.1-terra',speeds:[{id:'priority'}],efforts:['max']}]};}
+    async thread(){return {threadId:'sc-1',model:'gpt-6.1-terra',modelProvider:'openai',serviceTier:'priority',reasoningEffort:'max'};}
+    async close(){return {confirmed:false};}
+  }
+  const router=new HostRouter({
+    codexFactory:()=>new StubbornCodexHost(),
+    claudeFactory:o=>new ClaudeHost({...o,exe:process.execPath,exeArgs:[fakeClaude]})
+  });
+  await router.initialize({backends:['codex','claude']});
+  const firstCodex=router.codex;
+  // Simulate disconnect whose shutdown returns confirmed: false
+  firstCodex.emit('disconnect',new Error('Codex stalled on close'));
+  await tick();
+  await assert.rejects(router.ensureHost('codex'),/exit is not confirmed/i,'must refuse spawning replacement while prior host exit is unconfirmed');
+  assert.equal(codexInstances,1,'must not spawn second Codex client while first is unconfirmed');
+  const closeRes=await router.close();
+  assert.equal(closeRes.confirmed,false,'router.close() must not falsely report confirmed:true when a retired Codex host failed to confirm exit');
+});
+
+test('422a8f5e: bounded run reopens thinking when drain verifier discovers an unseen contradiction with rounds remaining',async t=>{
+  const dir=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'adhd-w3-drain-reopen-'));
+  const store=new Store(dir);
+  let host,verifierCalls=0;
+  const thinkerPrompts=[];
+  class DrainReopenHost extends EventEmitter{
+    constructor(){super();this.closed=false;this.threads=[];this.turns=[];host=this;}
+    async initialize(){this.account={type:'chatgpt'};return this;}
+    validate(){}
+    async thread(choice){const a={threadId:'dr-'+this.threads.length,model:choice.modelId,modelProvider:'openai',serviceTier:choice.speedId,reasoningEffort:choice.reasoning};this.threads.push(a);return a;}
+    async request(method,p){
+      if(method==='turn/interrupt')return {};
+      const turn={id:'drt-'+this.turns.length,p,done:false,isThinker:!p.outputSchema,isTracker:Boolean(p.outputSchema?.properties?.markdown),isVerifier:Boolean(p.outputSchema?.properties?.verdicts)};
+      this.turns.push(turn);
+      if(turn.isThinker){
+        const roundIdx=thinkerPrompts.length;
+        thinkerPrompts.push(p.input[0].text);
+        setImmediate(()=>{
+          if(this.closed)return;
+          const body=roundIdx<2?'Premature answer: latency is 5ms.\n<!-- loop:complete -->':'Corrected answer: latency is 500ms.\n<!-- loop:complete -->';
+          this.complete(turn,body);
+        });
+      }else if(turn.isTracker){
+        setTimeout(()=>{
+          if(this.closed)return;
+          const srcs=store.sources(id);
+          const latestSrc=srcs.at(-1);
+          const corrected=latestSrc.text.includes('500ms');
+          this.complete(turn,JSON.stringify({
+            markdown:'## Notes\n\n'+(corrected?'Corrected to 500ms.':'Claimed 5ms.'),
+            feedback:{findings:[{id:corrected?'c-fixed':'c-wrong',kind:'new',summary:corrected?'Latency is 500ms.':'Latency is 5ms.',sourceIds:[latestSrc.uid],evidenceIds:[]}],questions:[],nextDirections:[]}
+          }));
+        },20);
+      }else if(turn.isVerifier){
+        verifierCalls++;
+        setImmediate(()=>{
+          if(this.closed)return;
+          const claims=JSON.parse(p.input[0].text.split('Findings to verify (reference data):\n')[1].split('\n\nCited verbatim sources')[0]);
+          const verdicts=claims.map(c=>c.claimId==='c-wrong'
+            ?{claimId:c.claimId,verdict:'contradicted',rationale:'Drain verifier caught false 5ms claim.'}
+            :{claimId:c.claimId,verdict:'supported',rationale:'500ms matches source.'});
+          this.complete(turn,JSON.stringify({verdicts}));
+        });
+      }
+      return {turn:{id:turn.id,status:'inProgress'}};
+    }
+    complete(turn,text){
+      if(turn.done||this.closed)return;
+      turn.done=true;
+      this.emit('notification',{method:'item/completed',params:{threadId:turn.p.threadId,turnId:turn.id,item:{type:'agentMessage',id:turn.id+'-i',text}}});
+      this.emit('notification',{method:'turn/completed',params:{threadId:turn.p.threadId,turn:{id:turn.id,status:'completed'}}});
+    }
+    async close(){this.closed=true;return {confirmed:true};}
+  }
+  const runtime=new Runtime(store,{clientFactory:()=>new DrainReopenHost()});
+  const id=store.prepare({goal:'Reopen bounded run on drain-discovered contradiction',context:'ctx',requestId:'w3-drain-1'});
+  t.after(async()=>{await runtime.close();store.close();rmSync(dir,{recursive:true,force:true});});
+
+  runtime.start(id,{thinkers:[{modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],maxRounds:6,maxMinutes:1});
+  await runtime.runs.get(id).task;
+  const st=runtime.status(id);
+  assert.equal(st.state,'completed');
+  assert.ok(thinkerPrompts.length>=4,'thinker must reopen after rounds 1-2 drain discovers contradiction');
+  assert.match(thinkerPrompts[2],/c-wrong/);
+  assert.match(thinkerPrompts[2],/contradicted/);
+  assert.ok(verifierCalls>=2);
+  const reopenAudit=store.db.prepare("SELECT count(*) n FROM audit WHERE session_id=? AND type='reopened_for_contradiction'").get(id).n;
+  assert.equal(reopenAudit,1);
+});
+
+test('09610226: trust-ranked search never omits a verified match behind >50 unverified hits and concurrent backfill creates zero duplicates',t=>{
+  const dir=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'adhd-w3-fts-edge-'));
+  const store=new Store(dir);
+  let store2=null;
+  t.after(()=>{if(store2)store2.close();store.close();rmSync(dir,{recursive:true,force:true});});
+
+  const sid=store.prepare({goal:'Stress trust-ranking beyond 50 raw-BM25 hits',context:'ctx',requestId:'w3-fts-50'});
+  // Insert 60 unverified rounds with high keyword density for "chronoshift"
+  for(let i=0;i<60;i++){
+    store.source(sid,{turnId:'unv-'+i,threadId:'th',thinker:1,round:i+1,model:'m',text:'chronoshift '.repeat(12)+'unverified round '+i});
+  }
+  // Insert 1 round with low keyword density (single occurrence), backed by a SUPPORTED verdict!
+  const verifiedRound=store.source(sid,{turnId:'ver-61',threadId:'th',thinker:1,round:61,model:'m',text:'Verified finding about chronoshift measured at 99.9%.'});
+  store.record(sid,verifiedRound.sequence,'## Summary',{
+    findings:[{id:'f-verified',kind:'new',summary:'Verified finding.',sourceIds:[verifiedRound.uid],evidenceIds:[]}],
+    questions:[],nextDirections:[]
+  });
+  store.saveVerifications(sid,store.latest(sid).sequence,[{claimId:'f-verified',verdict:'supported',rationale:'Directly verified.',citedSources:[verifiedRound.uid],citedEvidence:[]}]);
+
+  // Even with limit: 1 (far below the 60 high-BM25 unverified hits!), the supported round MUST rank #1!
+  const top1=store.search({query:'chronoshift',recordType:'round',limit:1});
+  const top20=store.search({query:'chronoshift',recordType:'round',limit:20});
+  assert.equal(top1.results.length,1);
+  assert.equal(top1.results[0].recordId,verifiedRound.uid,'supported match outside top-50 raw BM25 must rank first even with limit:1');
+  assert.equal(top1.results[0].verdict,'supported');
+  assert.equal(top20.results[0].recordId,top1.results[0].recordId,'limit:1 must be an exact prefix of limit:20');
+
+  // Concurrent backfill simulation: wipe search_index on disk, then let another Store complete repair
+  // right between the first count check and BEGIN IMMEDIATE!
+  store.db.exec('DELETE FROM search_index');
+  store.db.exec('DELETE FROM search_index_keys');
+  const origTx=store.transaction.bind(store);
+  let raced=false;
+  store.transaction=(fn,readOnly=false)=>{
+    if(!raced){
+      raced=true;
+      // Second controller opens and repairs the entire empty index BEFORE store acquires BEGIN IMMEDIATE!
+      store2=new Store(dir);
+    }
+    return origTx(fn,readOnly);
+  };
+  try{
+    store.backfillSearchIndex();
+  }finally{
+    store.transaction=origTx;
+  }
+  const expected=store.db.prepare('SELECT (SELECT count(*) FROM workspaces)+(SELECT count(*) FROM sources)+(SELECT count(*) FROM revisions)+(SELECT count(*) FROM evidence) n').get().n;
+  assert.equal(store.db.prepare('SELECT count(*) n FROM search_index').get().n,expected,'concurrent backfill must leave zero duplicate rows');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM search_index_keys').get().n,expected);
+  const hits=store.search({query:'99.9',recordType:'round',limit:10});
+  assert.equal(hits.results.filter(r=>r.recordId===verifiedRound.uid).length,1,'each record must appear exactly once after concurrent repair');
+});

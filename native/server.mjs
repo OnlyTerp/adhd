@@ -65,7 +65,7 @@ export async function serve(runtime,{port=0}={}){
       return send(200,result);
     }catch(e){send(400,{error:e.message});}
   });
-  server.requestTimeout=30000;server.headersTimeout=10000;
+  server.requestTimeout=30000;server.keepAliveTimeout=30000;server.headersTimeout=35000;
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'127.0.0.1',resolve);});
   origin=`http://127.0.0.1:${server.address().port}`;
   return {origin,url:id=>`${origin}/?session=${encodeURIComponent(id)}`,close:()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();})};

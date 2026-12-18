@@ -8,7 +8,7 @@ import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {CodexClient} from './client.mjs';
 import {ClaudeHost} from './claude.mjs';
-import {processIdentityAsync} from './identity.mjs';
+import {processIdentityAsync, sameProcess} from './identity.mjs';
 
 // Selections made before backends existed name only a model.
 export const backendOf = s => s?.backend ?? (typeof s?.modelId === 'string' && s.modelId.startsWith('claude-') ? 'claude' : 'codex');
@@ -26,7 +26,7 @@ export class HostRouter extends EventEmitter {
     super(); this.cwd = cwd; this.env = env;
     this.factories = {codex: codexFactory, claude: claudeFactory, ...factories};
     this.hosts = new Map(); this.threads = new Map(); this.initializedBackends = new Set();
-    this.connecting = new Map(); this.closingHosts = new Map();
+    this.connecting = new Map(); this.retiredHosts = new Set();
     this.closed = false; this.unavailable = {};
   }
   // Every backend this installation could offer. ACP profiles and endpoints load lazily.
@@ -92,19 +92,41 @@ export class HostRouter extends EventEmitter {
         if (err.turnEnded === undefined) err.turnEnded = true;
       }
       if (backend && this.hosts.get(backend) === host) {
+        const priorIdentity = backend === 'codex' ? this.codexIdentity : null;
         this.hosts.delete(backend);
         if (backend === 'codex') this.codexIdentity = null;
         for (const [tid, h] of this.threads) if (h === host) this.threads.delete(tid);
         this.account = Object.fromEntries([...this.hosts].map(([id, h]) => [id, h.account]));
-        if (!this.closing && !this.closed && typeof host.close === 'function') {
-          const closing = Promise.resolve(host.close()).catch(() => ({confirmed: false})).finally(() => {
-            if (this.closingHosts.get(backend) === closing) this.closingHosts.delete(backend);
-          });
-          this.closingHosts.set(backend, closing);
+        if (!this.closing && !this.closed) {
+          const record = {backend, host, identity: priorIdentity, confirmed: false, closing: null};
+          this.retiredHosts.add(record);
+          record.closing = (typeof host.close === 'function' ? Promise.resolve(host.close()) : Promise.resolve({confirmed: procExited}))
+            .then(r => {
+              const ok = r?.confirmed === true || (r === undefined && procExited);
+              record.confirmed = ok;
+              if (ok) this.retiredHosts.delete(record);
+              return {confirmed: ok};
+            }, () => { record.confirmed = false; return {confirmed: false}; });
         }
       }
       this.emit('disconnect', err);
     });
+  }
+  async confirmRetired(record) {
+    if (record.confirmed) { this.retiredHosts.delete(record); return true; }
+    if (record.closing) await record.closing;
+    if (record.confirmed) { this.retiredHosts.delete(record); return true; }
+    if (record.identity && sameProcess(record.identity) === 'dead') {
+      record.confirmed = true; this.retiredHosts.delete(record); return true;
+    }
+    if (record.host?.proc && (record.host.proc.exitCode !== null || record.host.proc.signalCode !== null)) {
+      record.confirmed = true; this.retiredHosts.delete(record); return true;
+    }
+    if (typeof record.host?.close === 'function') {
+      const r = await Promise.resolve(record.host.close()).catch(() => ({confirmed: false}));
+      if (r?.confirmed === true) { record.confirmed = true; this.retiredHosts.delete(record); return true; }
+    }
+    return false;
   }
   async ensureHost(id) {
     const routerClosed = () => Object.assign(new Error('Host router is closed'), {code: 'HOST_CLOSED'});
@@ -117,8 +139,10 @@ export class HostRouter extends EventEmitter {
     const inflight = this.connecting.get(id);
     if (inflight) return inflight;
     const task = (async () => {
-      const priorClose = this.closingHosts.get(id);
-      if (priorClose) await priorClose;
+      for (const record of [...this.retiredHosts].filter(r => r.backend === id)) {
+        const ok = await this.confirmRetired(record);
+        if (!ok) throw new Error(`Prior ${id} host exit is not confirmed; refusing replacement admission.`);
+      }
       if (this.closed || this.closing) throw routerClosed();
       if (!this.factories[id]) await this.known();
       const factory = this.factories[id];
@@ -188,6 +212,7 @@ export class HostRouter extends EventEmitter {
   async release(threadId) { const host = this.threads.get(threadId); this.threads.delete(threadId); await host?.release?.(threadId); }
   hostIdentity() {
     const members = [...(this.codexIdentity?.status === 'alive' ? [this.codexIdentity] : [])];
+    for (const r of this.retiredHosts) if (!r.confirmed && r.identity?.status === 'alive') members.push(r.identity);
     for (const [id, h] of this.hosts) if (id !== 'codex') members.push(...(h.identities?.() ?? []));
     return members.length === 0 ? null : members.length === 1 ? members[0] : {members};
   }
@@ -198,7 +223,7 @@ export class HostRouter extends EventEmitter {
     this.closing = true; this.closed = true;
     const results = await Promise.all([...this.hosts.values()].map(h => h.close()));
     if (this.connecting.size) await Promise.allSettled([...this.connecting.values()]);
-    const extra = this.closingHosts.size ? await Promise.all([...this.closingHosts.values()]) : [];
-    return {confirmed: [...results, ...extra].every(r => r?.confirmed === true)};
+    const retiredOk = await Promise.all([...this.retiredHosts].map(r => this.confirmRetired(r)));
+    return {confirmed: results.every(r => r?.confirmed === true) && retiredOk.every(Boolean)};
   }
 }

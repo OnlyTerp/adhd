@@ -168,12 +168,19 @@ export class Store {
     this.db.prepare('INSERT INTO search_index_keys(session_id,record_type,record_id,fts_rowid) VALUES(?,?,?,?) ON CONFLICT(session_id,record_type,record_id) DO UPDATE SET fts_rowid=excluded.fts_rowid').run(sessionId,recordType,recordId,Number(ins.lastInsertRowid));
   }
   backfillSearchIndex(){
-    const expected=this.db.prepare('SELECT (SELECT count(*) FROM workspaces)+(SELECT count(*) FROM sources)+(SELECT count(*) FROM revisions)+(SELECT count(*) FROM evidence) n').get().n;
-    const indexed=this.db.prepare('SELECT count(*) n FROM search_index').get().n;
-    const keys=this.db.prepare('SELECT count(*) n FROM search_index_keys').get().n;
-    if(expected===0&&indexed===0&&keys===0)return;
-    if(expected===indexed&&expected===keys)return;
+    const counts=()=>({
+      expected:this.db.prepare('SELECT (SELECT count(*) FROM workspaces)+(SELECT count(*) FROM sources)+(SELECT count(*) FROM revisions)+(SELECT count(*) FROM evidence) n').get().n,
+      indexed:this.db.prepare('SELECT count(*) n FROM search_index').get().n,
+      keys:this.db.prepare('SELECT count(*) n FROM search_index_keys').get().n,
+    });
+    const pre=counts();
+    if(pre.expected===0&&pre.indexed===0&&pre.keys===0)return;
+    if(pre.expected===pre.indexed&&pre.expected===pre.keys)return;
     this.transaction(()=>{
+      // Re-read counts inside the write transaction so concurrent controller startups never race into duplicate inserts.
+      const {expected,indexed,keys}=counts();
+      if(expected===0&&indexed===0&&keys===0)return;
+      if(expected===indexed&&expected===keys)return;
       if(indexed===0){
         this.db.exec('DELETE FROM search_index_keys');
       }else{
@@ -213,20 +220,17 @@ export class Store {
     if(since!==undefined&&since!==null&&since!==''&&!Number.isFinite(Date.parse(since)))throw new Error('Invalid since date');
     if(until!==undefined&&until!==null&&until!==''&&!Number.isFinite(Date.parse(until)))throw new Error('Invalid until date');
     const max=Math.max(1,Math.min(50,Number.isInteger(limit)?limit:20));
-    const candidateLimit=Math.min(200,Math.max(max*4,50));
     const where=['search_index MATCH ?'],params=[fts];
     if(sessionId){where.push('search_index.session_id = ?');params.push(sessionId);}
     if(recordType){where.push('search_index.record_type = ?');params.push(recordType);}
     if(since){where.push('search_index.created_at >= ?');params.push(new Date(since).toISOString());}
     if(until){where.push('search_index.created_at <= ?');params.push(new Date(until).toISOString());}
-    params.push(candidateLimit);
-    const sql="SELECT search_index.session_id, search_index.record_type, search_index.record_id, search_index.title, search_index.created_at, "+
-      "snippet(search_index, 4, '\u0001', '\u0002', '…', 24) AS body_snippet, "+
-      "snippet(search_index, 3, '\u0001', '\u0002', '…', 16) AS title_snippet, "+
-      "bm25(search_index) AS score, workspaces.goal AS session_goal "+
-      "FROM search_index LEFT JOIN workspaces ON workspaces.id = search_index.session_id "+
-      "WHERE "+where.join(' AND ')+" ORDER BY score ASC, search_index.created_at DESC LIMIT ?";
-    const rows=this.db.prepare(sql).all(...params);
+    // Phase 1: score and trust-rank every FTS5 match before applying LIMIT so verified/supported hits
+    // are never dropped behind a large block of lower-trust text matches.
+    const metaSql="SELECT search_index.rowid AS fts_rowid, search_index.session_id, search_index.record_type, search_index.record_id, search_index.created_at, "+
+      "bm25(search_index) AS score FROM search_index WHERE "+where.join(' AND ');
+    const rows=this.db.prepare(metaSql).all(...params);
+    if(!rows.length)return {query,total:0,results:[],groups:[]};
     const sessionMeta=new Map();
     const getSessionMeta=sid=>{
       let m=sessionMeta.get(sid);
@@ -259,8 +263,7 @@ export class Store {
       return m;
     };
     const toPublicVer=list=>list.map(v=>({claimId:v.claim_id,verdict:v.verdict,rationale:v.rationale,citedSources:v.citedSources??[],citedEvidence:v.citedEvidence??[]}));
-    const enriched=rows.map(r=>{
-      const rawSnippet=r.body_snippet&&r.body_snippet.includes('\u0001')?r.body_snippet:(r.title_snippet&&r.title_snippet.includes('\u0001')?r.title_snippet:r.body_snippet||r.title||'');
+    const ranked=rows.map(r=>{
       const m=getSessionMeta(r.session_id);
       let matchedVer=[],sourceIds=new Set(),evidenceIds=new Set(),evidenceStatus=null,supersedes=null,supersededByList=[];
       if(r.record_type==='note'){
@@ -297,12 +300,10 @@ export class Store {
         }
       }
       return {
+        ftsRowid:r.fts_rowid,
         sessionId:r.session_id,
-        sessionGoal:r.session_goal??'',
         recordType:r.record_type,
         recordId:r.record_id,
-        title:r.title,
-        snippet:formatSnippet(rawSnippet),
         score:r.score,
         createdAt:r.created_at,
         verdict:aggregateVerdict(matchedVer),
@@ -315,8 +316,39 @@ export class Store {
         superseded:supersededByList.length>0,
       };
     });
-    enriched.sort((a,b)=>(searchTrustTier(a)-searchTrustTier(b))||(a.score-b.score)||b.createdAt.localeCompare(a.createdAt));
-    const results=enriched.slice(0,max);
+    ranked.sort((a,b)=>(searchTrustTier(a)-searchTrustTier(b))||(a.score-b.score)||b.createdAt.localeCompare(a.createdAt));
+    const winners=ranked.slice(0,max);
+    // Phase 2: fetch title, highlighted snippets, and session goal only for the winning <=max rows.
+    const placeholders=winners.map(()=>'?').join(',');
+    const detailSql="SELECT search_index.rowid AS fts_rowid, search_index.title, "+
+      "snippet(search_index, 4, '\u0001', '\u0002', '…', 24) AS body_snippet, "+
+      "snippet(search_index, 3, '\u0001', '\u0002', '…', 16) AS title_snippet, "+
+      "workspaces.goal AS session_goal "+
+      "FROM search_index LEFT JOIN workspaces ON workspaces.id = search_index.session_id "+
+      "WHERE search_index MATCH ? AND search_index.rowid IN ("+placeholders+")";
+    const details=new Map(this.db.prepare(detailSql).all(fts,...winners.map(w=>w.ftsRowid)).map(d=>[d.fts_rowid,d]));
+    const results=winners.map(({ftsRowid,...item})=>{
+      const d=details.get(ftsRowid);
+      const rawSnippet=d?.body_snippet&&d.body_snippet.includes('\u0001')?d.body_snippet:(d?.title_snippet&&d.title_snippet.includes('\u0001')?d.title_snippet:d?.body_snippet||d?.title||'');
+      return {
+        sessionId:item.sessionId,
+        sessionGoal:d?.session_goal??'',
+        recordType:item.recordType,
+        recordId:item.recordId,
+        title:d?.title??'',
+        snippet:formatSnippet(rawSnippet),
+        score:item.score,
+        createdAt:item.createdAt,
+        verdict:item.verdict,
+        verdictSummary:item.verdictSummary,
+        verifications:item.verifications,
+        citations:item.citations,
+        evidenceStatus:item.evidenceStatus,
+        supersedes:item.supersedes,
+        supersededBy:item.supersededBy,
+        superseded:item.superseded,
+      };
+    });
     const groupMap=new Map();
     for(const item of results){
       let g=groupMap.get(item.sessionId);

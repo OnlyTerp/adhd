@@ -109,6 +109,8 @@ class ResearchRun {
     this.verifierChoice=config.verifier??config.tracker;
     this.verifierEnabled=config.verifierEnabled!==false;
     this.recordedTurnUsage=new Map();
+    this.checkedCodexHosts=new WeakSet();
+    this.codexPlanChecks=new WeakMap();
     this.recorder={status:'waiting',error:null,retries:0,uncertain:false,contextBudgetBytes:config.trackerContextBytes};
     this.verifier={status:'waiting',error:null,verifiedCount:0,totalCount:0,revisionSequence:0};
     this.metrics={submittedBytes:0,generatedBytes:0,turns:0,trackerRotations:0,verifierRotations:0,trackerLatencyMs:0,...previous?.detail.metrics};
@@ -215,6 +217,36 @@ class ResearchRun {
     if(changed)this.tokenBudget();
     return usage;
   }
+  async checkCodexPlan(forRecovery=false){
+    if(typeof this.client?.rateLimits!=='function')return;
+    const readLimits=()=>this.client.rateLimits?.().catch(()=>null);
+    let limits=await readLimits();if(!limits)limits=await readLimits();
+    if(!limits&&!this.config.allowCredits)throw new Error('Could not read Codex plan usage, so ADHD cannot confirm the run will not spend purchased credits. Try again, choose another backend, or set allowCredits.');
+    if(limits){
+      const prevGuard=this.usageGuard;
+      this.usageGuard='boot';
+      for(const l of Object.values(limits.rateLimitsByLimitId??{}))this.usageWindow(l);
+      if(!limits.rateLimitsByLimitId)this.usageWindow(limits.rateLimits);
+      this.usageGuard=prevGuard;
+      const used=this.metrics.usagePercent??0;
+      if(!this.config.allowCredits&&(used>=100||limits.ordinaryUsageAllowed===false))throw new Error('Codex usage limit reached ('+used+'%). ADHD does not spend purchased credits unless allowCredits is true. Choose a thinker and tracker on another backend from goal_loop_catalog.');
+      if(!forRecovery&&this.config.continuous&&used>=this.config.maxUsagePercent)throw new Error('Codex usage is at '+used+'%, at or above maxUsagePercent '+this.config.maxUsagePercent+'. Raise it to start a continuous run.');
+    }
+  }
+  async ensureBackend(choice){
+    const id=backendOf(choice);
+    if(typeof this.client?.ensureHost!=='function')return;
+    const host=await this.client.ensureHost(id);
+    if(this.stopIntent||this.closing||this.finished)return;
+    if(id==='codex'&&host&&!this.checkedCodexHosts.has(host)){
+      let check=this.codexPlanChecks.get(host);
+      if(!check){
+        check=this.checkCodexPlan(true).then(()=>{this.checkedCodexHosts.add(host);}).finally(()=>{if(this.codexPlanChecks.get(host)===check)this.codexPlanChecks.delete(host);});
+        this.codexPlanChecks.set(host,check);
+      }
+      await check;
+    }
+  }
   pauseReady(){if(this.state==='pausing'&&this.actors.filter(a=>a.role==='thinker').every(a=>!a.inflight)){this.state='paused';this.persist();}}
   expected(e){return e.expectedStop===true||(e.code==='HOST_CLOSED'&&this.closing);}
   async addActor(choice,role,index){
@@ -255,13 +287,8 @@ class ResearchRun {
     for(const b of new Set(choices0.map(backendOf))){const cap=this.client.capabilities?.(b)??{};
       if(cap.billing==='per-token'&&!this.config.maxTokens&&(this.config.continuous||!this.config.allowCredits))throw new Error(b+' bills per token. Set maxTokens (a token budget for the whole run) to use it.');}
     // Without the free plan read, a spent Codex plan would bill purchased credits; read twice, then refuse.
-    const usesCodex=typeof this.client.rateLimits==='function'&&choices0.some(c=>backendOf(c)==='codex'),readLimits=()=>this.client.rateLimits?.().catch(()=>null);
-    let limits=await readLimits();if(!limits&&usesCodex)limits=await readLimits();
-    if(!limits&&usesCodex&&!this.config.allowCredits)throw new Error('Could not read Codex plan usage, so ADHD cannot confirm the run will not spend purchased credits. Try again, choose another backend, or set allowCredits.');
-    if(limits){this.usageGuard='boot';for(const l of Object.values(limits.rateLimitsByLimitId??{}))this.usageWindow(l);if(!limits.rateLimitsByLimitId)this.usageWindow(limits.rateLimits);
-      const used=this.metrics.usagePercent??0;if(!this.config.allowCredits&&(used>=100||limits.ordinaryUsageAllowed===false))throw new Error('Codex usage limit reached ('+used+'%). ADHD does not spend purchased credits unless allowCredits is true. Choose a thinker and tracker on another backend from goal_loop_catalog.');
-      if(this.config.continuous&&used>=this.config.maxUsagePercent)throw new Error('Codex usage is at '+used+'%, at or above maxUsagePercent '+this.config.maxUsagePercent+'. Raise it to start a continuous run.');
-      this.usageGuard=null;}
+    const usesCodex=typeof this.client.rateLimits==='function'&&choices0.some(c=>backendOf(c)==='codex');
+    if(usesCodex){await this.checkCodexPlan(false);if(this.client.codex)this.checkedCodexHosts.add(this.client.codex);}
     this.host=this.client.hostIdentity?this.client.hostIdentity():this.client.proc?.pid?processIdentity(this.client.proc.pid):null;this.persist();
     const choices=this.recordOnly?[this.config.tracker]:this.config.thinkers;
     for(const choice of choices)this.client.validate(choice);
@@ -270,14 +297,27 @@ class ResearchRun {
     if(this.stopIntent)return this.stopTask;
     this.state=this.recordOnly?'draining':'running';this.persist();this.store.audit(this.id,'host','admitted',{receipts:this.receipts,account:this.client.account,recordOnly:this.recordOnly});
     if(!this.recordOnly){
-      const thinking=Promise.all(this.actors.filter(a=>a.role==='thinker').map(a=>this.think(a)));
-      this.trackerBoot=Promise.resolve().then(async()=>{await this.client.ensureHost?.(backendOf(this.config.tracker));if(this.stopIntent||this.closing||this.finished)return null;this.client.validate(this.config.tracker);return this.addActor(this.config.tracker,'tracker',0);}).then(actor=>{if(!actor)return;this.trackerReady=true;this.scheduleTracker();}).catch(e=>{if(!this.expected(e)&&!this.finished&&!this.closing&&!this.stopIntent){this.recorder={...this.recorder,status:'blocked',error:e.message,uncertain:Boolean(e.uncertain)};this.store.audit(this.id,'tracker','blocked',{error:e.message});this.persist();}});
-      await thinking;
+      this.trackerBoot=Promise.resolve().then(async()=>{await this.ensureBackend(this.config.tracker);if(this.stopIntent||this.closing||this.finished)return null;this.client.validate(this.config.tracker);return this.addActor(this.config.tracker,'tracker',0);}).then(actor=>{if(!actor)return;this.trackerReady=true;this.scheduleTracker();}).catch(e=>{if(!this.expected(e)&&!this.finished&&!this.closing&&!this.stopIntent){this.recorder={...this.recorder,status:'blocked',error:e.message,uncertain:Boolean(e.uncertain)};this.store.audit(this.id,'tracker','blocked',{error:e.message});this.persist();}});
+      for(;;){
+        await Promise.all(this.actors.filter(a=>a.role==='thinker'&&!a.done).map(a=>this.think(a)));
+        if(this.stopIntent||this.finished)return this.stopTask;
+        this.outcome=['round_limit','time_limit'].includes(this.reason)?'limited':this.reason==='external_evidence_required'?'blocked':'completed';
+        this.state='draining';this.persist();await this.trackerBoot;await this.track();
+        if(!this.stopIntent&&!this.finished&&!this.usageGuard&&this.verifierEnabled)await this.verify().catch(()=>{});
+        if(this.stopIntent||this.finished||this.usageGuard||this.timeUp||this.outcome!=='completed')break;
+        const maxR=this.config.maxRounds??Infinity;
+        const reopen=this.actors.filter(a=>a.role==='thinker'&&a.round<maxR&&this.contradictionArrived(a));
+        if(!reopen.length)break;
+        for(const a of reopen){a.done=false;a.claims=0;}
+        this.metrics.completeClaims=0;
+        this.outcome=null;this.state='running';
+        this.store.audit(this.id,'host','reopened_for_contradiction',{thinkers:reopen.map(a=>a.index)});
+        this.persist();
+      }
+    }else{
+      this.state='draining';this.persist();await this.track();
+      if(!this.stopIntent&&!this.finished&&!this.usageGuard&&this.verifierEnabled)await this.verify().catch(()=>{});
     }
-    if(this.stopIntent||this.finished)return this.stopTask;
-    this.outcome=this.recordOnly?this.outcome:['round_limit','time_limit'].includes(this.reason)?'limited':this.reason==='external_evidence_required'?'blocked':'completed';
-    this.state='draining';this.persist();await this.trackerBoot;await this.track();
-    if(!this.stopIntent&&!this.finished&&!this.usageGuard&&this.verifierEnabled)await this.verify().catch(()=>{});
     if(!this.stopIntent&&!this.finished){const pending=this.store.pending(this.id);await this.finish(pending.n||pending.evidencePending?'recording_failed':this.outcome);}else await this.stopTask;
   }
   notification(msg){
@@ -457,7 +497,7 @@ class ResearchRun {
     let tracker=this.actors.find(a=>a.role==='tracker'&&!a.retired);
     const ensureTracker=async reason=>{
       if(tracker&&!tracker.retired)return tracker;
-      await this.client.ensureHost?.(backendOf(this.config.tracker));
+      await this.ensureBackend(this.config.tracker);
       if(this.stopIntent||this.closing||this.finished)return null;
       this.client.validate(this.config.tracker);
       tracker=await this.addActor(this.config.tracker,'tracker',0);
@@ -482,7 +522,7 @@ class ResearchRun {
         if(this.stopIntent||this.closing)return;
         if(!tracker||tracker.retired){await ensureTracker('thread_rotated');if(this.stopIntent||this.closing)return;prompt=build(tracker);}
         if(tracker.contextBytes>0&&tracker.contextBytes+bytes(prompt)+TRACKER_TURN_RESERVE>Math.min(this.config.trackerContextBytes,TRACKER_THREAD_BYTES)){
-          tracker.retired=true;void Promise.resolve(this.client.release?.(tracker.threadId)).catch(()=>{});await this.client.ensureHost?.(backendOf(this.config.tracker));if(this.stopIntent||this.closing||this.finished)return;this.client.validate(this.config.tracker);tracker=await this.addActor(this.config.tracker,'tracker',0);this.metrics.trackerRotations++;this.store.audit(this.id,'tracker','checkpoint_restart',{acceptedRevision:this.store.head(this.id).revision,inputRevision:packet.revision});if(this.stopIntent)return;prompt=build(tracker);
+          tracker.retired=true;void Promise.resolve(this.client.release?.(tracker.threadId)).catch(()=>{});await this.ensureBackend(this.config.tracker);if(this.stopIntent||this.closing||this.finished)return;this.client.validate(this.config.tracker);tracker=await this.addActor(this.config.tracker,'tracker',0);this.metrics.trackerRotations++;this.store.audit(this.id,'tracker','checkpoint_restart',{acceptedRevision:this.store.head(this.id).revision,inputRevision:packet.revision});if(this.stopIntent)return;prompt=build(tracker);
         }
         this.recorder.status='recording';this.persist();let ended=false;
         try{
@@ -588,7 +628,7 @@ class ResearchRun {
           this.store.audit(this.id,'verifier','thread_rotated',{revisionSequence:rev.sequence,rotations:this.metrics.verifierRotations,reason:'context_budget'});
         }
         if(!verifier){
-          await this.client.ensureHost?.(backendOf(this.verifierChoice));
+          await this.ensureBackend(this.verifierChoice);
           if(this.stopIntent||this.finished||this.closing||this.usageGuard)return;
           this.client.validate(this.verifierChoice);
           verifier=await this.addActor(this.verifierChoice,'verifier',0);
