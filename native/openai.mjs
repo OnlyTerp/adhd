@@ -18,6 +18,12 @@ export const SUMMARY_PREFIX = 'Summary of earlier rounds (compacted):\n';
 export const SUMMARY_ACK = 'Noted. I will continue from this summary.';
 export const SCHEMA_SUFFIX = '\n\nReply with only one JSON object matching this JSON Schema, no prose and no code fence: ';
 const SPEEDS = [{id: 'standard', label: 'Standard'}];
+const EFFORT_RANK = ['max', 'xhigh', 'high', 'medium', 'low', 'default'];
+function highestEffort(efforts) {
+  const list = Array.isArray(efforts) ? efforts.filter(e => typeof e === 'string' && e.trim()) : [];
+  for (const r of EFFORT_RANK) if (list.includes(r)) return r;
+  return list.at(-1) ?? 'default';
+}
 
 export const estimateTokens = messages => Math.ceil(messages.reduce((n, m) => n + Buffer.byteLength(m.content ?? '', 'utf8'), 0) / 3.5);
 const isLocalHost = hostname => LOCAL_HOSTS.has(hostname);
@@ -349,7 +355,7 @@ export class OpenAICompatibleHost extends EventEmitter {
     return {verified: true, source: `OpenAI-compatible endpoint ${this.endpoint.name} (${this.urlHost}); models from configuration, the model the endpoint echoes is checked per response`,
       backend: this.id, account: this.account,
       capabilities: {toolFree: 'by-construction', usageMeter: 'tokens', billing: this.endpoint.billing, structuredOutput: 'prompted', compaction: 'own'},
-      models: this.endpoint.models.map(m => ({id: m.id, label: m.label, efforts: [...m.efforts], speeds: SPEEDS.map(s => ({...s})), contextTokens: m.contextTokens}))};
+      models: this.endpoint.models.map(m => ({id: m.id, label: m.label, efforts: [...m.efforts], maximumReasoning: {value: highestEffort(m.efforts)}, speeds: SPEEDS.map(s => ({...s})), contextTokens: m.contextTokens}))};
   }
   async thread(selection, instructions, cwd, {outputSchema} = {}) {
     if (this.closed || this.closing) throw Object.assign(new Error('OpenAI-compatible host is closed'), {code: 'HOST_CLOSED'});

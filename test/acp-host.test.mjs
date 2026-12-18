@@ -36,7 +36,14 @@ test('profile, catalog, validation and receipt follow the backend contract', asy
   const c = host.catalog();
   assert.equal(c.backend, 'devin');
   assert.deepEqual(c.capabilities, {toolFree: 'detected', usageMeter: 'tokens', billing: 'free', structuredOutput: 'prompted', compaction: 'unknown'});
-  assert.deepEqual(c.models, [{id: 'swe-2', label: 'SWE-2', efforts: ['default'], speeds: [{id: 'standard', label: 'Standard'}]}, {id: 'swe-2-flash', label: 'SWE-2 Flash', efforts: ['default'], speeds: [{id: 'standard', label: 'Standard'}]}]);
+  assert.deepEqual(c.models, [
+    {id: 'swe-2', label: 'SWE-2', efforts: ['default'], maximumReasoning: {value: 'default'}, speeds: [{id: 'standard', label: 'Standard'}]},
+    {id: 'swe-2-flash', label: 'SWE-2 Flash', efforts: ['default'], maximumReasoning: {value: 'default'}, speeds: [{id: 'standard', label: 'Standard'}]}
+  ]);
+  for (const m of c.models) {
+    assert.equal(m.maximumReasoning.value, 'default');
+    host.validate({backend: 'devin', modelId: m.id, speedId: m.speeds[0].id, reasoning: m.maximumReasoning.value});
+  }
   host.validate(swe);
   assert.throws(() => host.validate({...swe, backend: 'claude'}), /not devin/);
   assert.throws(() => host.validate({modelId: 'swe-2', speedId: 'standard', reasoning: 'default'}), /not devin/);

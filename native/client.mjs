@@ -25,9 +25,10 @@ export const CODEX_CAPABILITIES = {toolFree: 'attested', usageMeter: 'plan', bil
 const efforts = m => (m.supportedReasoningEfforts ?? []).map(e => e.reasoningEffort);
 
 export class CodexClient extends EventEmitter {
-  constructor({exe, cwd, requestTimeout=20000}={}) {
+  constructor({exe, cwd, requestTimeout=20000, closeForceMs=1000, closeDeadlineMs=6500}={}) {
     const [bin, ...lead] = exe ? [exe] : discoverCodex();
     super(); this.pending=new Map(); this.seq=0; this.closed=false; this.requestTimeout=requestTimeout;
+    this.closeForceMs=closeForceMs; this.closeDeadlineMs=closeDeadlineMs; this.closeAttempted=false;
     // notify=[]: the user's desktop notify hook must not fire after every research round.
     this.proc=spawn(bin,[...lead,'-c','notify=[]','app-server','--stdio'],{cwd, shell:false, windowsHide:true, stdio:['pipe','pipe','pipe']});
     this.exe=bin; this.stderr=''; this.buffer=''; const decoder=new StringDecoder('utf8');
@@ -96,21 +97,36 @@ export class CodexClient extends EventEmitter {
     if(receipt.model!==selection.modelId||receipt.modelProvider!=='openai'||receipt.serviceTier!==selection.speedId||receipt.reasoningEffort!==selection.reasoning)throw new Error('Host did not admit the exact requested model, provider, tier and effort. No inference started.');
     return {threadId:receipt.thread.id,model:receipt.model,modelProvider:receipt.modelProvider,serviceTier:receipt.serviceTier,reasoningEffort:receipt.reasoningEffort,environmentAccess:false};
   }
-  async close(){
+  async close({forceMs=this.closeForceMs??1000, deadlineMs=this.closeDeadlineMs??6500}={}){
     if(this.closePromise)return this.closePromise;
     this.closing=true;
-    this.closePromise=new Promise(resolve=>{
-      if(this.proc.exitCode!==null||this.proc.signalCode!==null){resolve({confirmed:true});return;}
-      let force,deadline;const finish=confirmed=>{clearTimeout(force);clearTimeout(deadline);this.proc.removeListener('close',exited);resolve({confirmed});};
+    const exitedNow=()=>this.proc.exitCode!==null||this.proc.signalCode!==null;
+    if(exitedNow()){this.closePromise=Promise.resolve({confirmed:true});return this.closePromise;}
+    const retry=this.closeAttempted===true;
+    this.closeAttempted=true;
+    const promise=new Promise(resolve=>{
+      let force,deadline,done=false;
+      const finish=confirmed=>{
+        if(done)return;
+        done=true;
+        clearTimeout(force);clearTimeout(deadline);
+        this.proc.removeListener('close',exited);
+        if(!confirmed&&this.closePromise===promise)this.closePromise=null;
+        resolve({confirmed});
+      };
       const exited=()=>finish(true);this.proc.once('close',exited);
-      this.proc.stdin.end();
-      force=setTimeout(()=>{
+      const killNow=()=>{
+        if(exitedNow()){finish(true);return;}
         if(process.platform==='win32'){
           const killer=spawn('taskkill.exe',['/PID',String(this.proc.pid),'/T','/F'],{windowsHide:true,stdio:'ignore',timeout:4000});killer.on('error',()=>{});
-        }else this.proc.kill('SIGKILL');
-      },1000);
-      deadline=setTimeout(()=>finish(false),6500);
+        }else{try{this.proc.kill('SIGKILL');}catch{}}
+      };
+      try{this.proc.stdin.end();}catch{}
+      if(retry)killNow();
+      else force=setTimeout(killNow,forceMs);
+      deadline=setTimeout(()=>finish(exitedNow()),deadlineMs);
     });
-    return this.closePromise;
+    this.closePromise=promise;
+    return promise;
   }
 }

@@ -1,17 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {spawn} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {Store} from '../native/store.mjs';
 import {Runtime} from '../native/runtime.mjs';
 import {HostRouter} from '../native/router.mjs';
+import {CodexClient} from '../native/client.mjs';
 import {ClaudeHost} from '../native/claude.mjs';
+import {AcpHost} from '../native/acp.mjs';
 import {processIdentityAsync} from '../native/identity.mjs';
 
 const fakeClaude=fileURLToPath(new URL('./fake-claude.mjs',import.meta.url));
+const fakeAcp=fileURLToPath(new URL('./fake-acp.mjs',import.meta.url));
 const opus={backend:'claude',modelId:'claude-opus-5-5',speedId:'standard',reasoning:'max'};
 const sonnet={backend:'claude',modelId:'claude-sonnet-5-5',speedId:'standard',reasoning:'medium'};
 const terra={backend:'codex',modelId:'gpt-6.1-terra',speedId:'priority',reasoning:'max'};
@@ -632,6 +636,13 @@ test('09610226: FTS5 search includes verdict & citation lineage, demotes contrad
   const rev1=store.latest(s1);
   store.saveVerifications(s1,rev1.sequence,[{claimId:'claim-bad',verdict:'contradicted',rationale:'Contradicted by calibrated probe.',citedSources:[r1.uid],citedEvidence:[evOld.evidenceId]}]);
 
+  // While claim-bad is active in latest revision, r1 is contradicted (tier 4) and ranks below unverified r2 (tier 1) despite 3x keyword density
+  const activeRoundHits=store.search({query:'quantumflux',recordType:'round'});
+  assert.equal(activeRoundHits.results.length,2);
+  assert.equal(activeRoundHits.results[0].recordId,r2.uid,'unverified round must outrank actively contradicted round');
+  assert.equal(activeRoundHits.results[1].recordId,r1.uid);
+  assert.equal(activeRoundHits.results[1].verdict,'contradicted');
+
   store.record(s1,r2.sequence,'## Note 2\n\nquantumflux verified latency is 420ms.',{
     findings:[{id:'claim-good',kind:'correction',summary:'quantumflux latency is 420ms.',sourceIds:[r2.uid],evidenceIds:[evNew.evidenceId]}],
     questions:[],nextDirections:[]
@@ -661,13 +672,13 @@ test('09610226: FTS5 search includes verdict & citation lineage, demotes contrad
   assert.equal(evHits.results[1].superseded,true);
   assert.deepEqual(evHits.results[1].supersededBy,[evNew.evidenceId]);
 
-  // Search rounds: supported round MUST rank ABOVE contradicted round with verdict lineage!
+  // Search rounds: supported round MUST rank ABOVE round whose contradicted claim was retired (no ghost verdict)
   const roundHits=store.search({query:'quantumflux',recordType:'round'});
   assert.equal(roundHits.results.length,2);
-  assert.equal(roundHits.results[0].recordId,r2.uid,'round backing supported claim must outrank round backing contradicted claim');
+  assert.equal(roundHits.results[0].recordId,r2.uid,'round backing supported claim must outrank round without active supported claim');
   assert.equal(roundHits.results[0].verdict,'supported');
   assert.equal(roundHits.results[1].recordId,r1.uid);
-  assert.equal(roundHits.results[1].verdict,'contradicted');
+  assert.equal(roundHits.results[1].verdict,null,'retired claim-bad must not leave a ghost contradicted verdict on r1');
 
   // 3. Partial startup backfill test: simulate upgraded DB where search_index has ONLY 1 row and search_index_keys is empty!
   store.source(s2,{turnId:'fts-s2-r1',threadId:'th2',thinker:1,round:1,model:'m',text:'unique_partial_backfill_marker_7788'});
@@ -913,4 +924,556 @@ test('09610226: trust-ranked search never omits a verified match behind >50 unve
   assert.equal(store.db.prepare('SELECT count(*) n FROM search_index_keys').get().n,expected);
   const hits=store.search({query:'99.9',recordType:'round',limit:10});
   assert.equal(hits.results.filter(r=>r.recordId===verifiedRound.uid).length,1,'each record must appear exactly once after concurrent repair');
+});
+
+// -----------------------------------------------------------------------------
+// Wave 4 P1 (53423a21): Continuous objective_answered auto-resume on contradiction + negative controls
+// -----------------------------------------------------------------------------
+test('53423a21: continuous run paused as objective_answered auto-resumes on late contradiction via verifyLoop (fresh and cached) and respects manual/usage/non-contradicted negative controls',async t=>{
+  const dir=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'adhd-w4-cont-resume-'));
+  const store=new Store(dir);
+  let host,releaseVerifier=null,verdictToReturn='contradicted';
+  const thinkerPrompts=[];
+  class DelayedVerifyContHost extends EventEmitter{
+    constructor(){super();this.closed=false;this.threads=[];this.turns=[];host=this;}
+    async initialize(){this.account={type:'chatgpt'};return this;}
+    validate(){}
+    catalog(){return {verified:true};}
+    async thread(choice){const a={threadId:'cvr-'+this.threads.length,model:choice.modelId,modelProvider:'openai',serviceTier:choice.speedId,reasoningEffort:choice.reasoning};this.threads.push(a);return a;}
+    async request(method,p){
+      if(method==='turn/interrupt')return {};
+      const turn={id:'cvrt-'+this.turns.length,p,done:false,isThinker:!p.outputSchema,isTracker:Boolean(p.outputSchema?.properties?.markdown),isVerifier:Boolean(p.outputSchema?.properties?.verdicts)};
+      this.turns.push(turn);
+      if(turn.isThinker)thinkerPrompts.push(p.input[0].text);
+      else if(turn.isVerifier){
+        releaseVerifier=(overrideVerdict)=>{
+          const claims=JSON.parse(p.input[0].text.split('Findings to verify (reference data):\n')[1].split('\n\nCited verbatim sources')[0]);
+          const v=overrideVerdict??verdictToReturn;
+          this.complete(turn,JSON.stringify({verdicts:claims.map(c=>({claimId:c.claimId,verdict:v,rationale:'Late verifier returned '+v}))}));
+        };
+      }
+      return {turn:{id:turn.id,status:'inProgress'}};
+    }
+    complete(turn,text){
+      if(turn.done||this.closed)return;
+      turn.done=true;
+      this.emit('notification',{method:'item/completed',params:{threadId:turn.p.threadId,turnId:turn.id,item:{type:'agentMessage',id:turn.id+'-i',text}}});
+      this.emit('notification',{method:'turn/completed',params:{threadId:turn.p.threadId,turn:{id:turn.id,status:'completed'}}});
+    }
+    async close(){this.closed=true;return {confirmed:true};}
+  }
+  const runtime=new Runtime(store,{clientFactory:()=>new DelayedVerifyContHost()});
+  const id=store.prepare({goal:'Auto-resume continuous objective_answered pause on late contradiction',context:'ctx',requestId:'w4-cont-resume'});
+  t.after(async()=>{await runtime.close();store.close();rmSync(dir,{recursive:true,force:true});});
+
+  runtime.start(id,{thinkers:[{modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],continuous:true,maxUsagePercent:80});
+  const run=runtime.runs.get(id);
+  const t1=await until(()=>host?.turns.find(x=>x.isThinker));
+  host.complete(t1,'Initial claim: latency is 5ms.\n<!-- loop:complete -->');
+  const t2=await until(()=>host.turns.filter(x=>x.isThinker)[1]);
+  // Thinker claims complete a second time BEFORE verifier returns -> pauses as objective_answered!
+  host.complete(t2,'Double-checked: latency is 5ms.\n<!-- loop:complete -->');
+  await until(()=>runtime.status(id).state==='paused'&&runtime.status(id).run.reason==='objective_answered');
+  assert.equal(run.metrics.completeClaims,2);
+
+  // Tracker records finding f-late; verifier turn starts while run is paused as objective_answered
+  const tk1=await until(()=>host.turns.find(x=>x.isTracker&&!x.done));
+  const srcs1=store.sources(id);
+  host.complete(tk1,JSON.stringify({
+    markdown:'## Rev 1',
+    feedback:{findings:[{id:'f-late',kind:'new',summary:'Latency is 5ms.',sourceIds:[srcs1[0].uid],evidenceIds:[]}],questions:[],nextDirections:[]}
+  }));
+  await until(()=>releaseVerifier!==null);
+
+  // Negative control 1: a SUPPORTED verdict while objective_answered paused MUST NOT auto-resume!
+  const firstRelease=releaseVerifier;releaseVerifier=null;
+  firstRelease('supported');
+  await until(()=>store.latestVerifications(id).length===1);
+  for(let i=0;i<20;i++)await tick();
+  assert.equal(runtime.status(id).state,'paused','supported verdict must NOT auto-resume objective_answered pause');
+  assert.equal(runtime.status(id).run.reason,'objective_answered');
+  assert.equal(host.turns.filter(x=>x.isThinker).length,2);
+
+  // Now record Rev 2 with a new finding f-refuted; verifier returns CONTRADICTED -> MUST auto-resume!
+  store.record(id,srcs1[1].sequence,'## Rev 2',{
+    findings:[{id:'f-refuted',kind:'new',summary:'Latency is still 5ms.',sourceIds:[srcs1[1].uid],evidenceIds:[]}],
+    questions:[],nextDirections:[]
+  });
+  void run.verify();
+  await until(()=>releaseVerifier!==null);
+  const secondRelease=releaseVerifier;releaseVerifier=null;
+  secondRelease('contradicted');
+
+  const t3=await until(()=>host.turns.filter(x=>x.isThinker)[2]);
+  assert.equal(runtime.status(id).state,'running','contradicted verdict must auto-resume objective_answered continuous pause');
+  assert.equal(runtime.status(id).run.reason,null,'reason must clear on auto-resume');
+  assert.equal(run.metrics.completeClaims,0,'completeClaims must reset to 0');
+  assert.equal(run.actors.find(a=>a.role==='thinker').claims,0,'thinker claims must reset to 0');
+  assert.match(thinkerPrompts[2],/f-refuted/,'resumed thinker must receive contradicted claim');
+  assert.match(thinkerPrompts[2],/contradicted/);
+  const resumedAudits=store.db.prepare("SELECT data FROM audit WHERE session_id=? AND type='resumed_for_contradiction'").all(id);
+  assert.equal(resumedAudits.length,1,'must log resumed_for_contradiction audit record');
+
+  // Negative control 2: manual pause (reason === null) MUST NOT auto-resume on contradiction!
+  await runtime.control(id,'pause');
+  host.complete(t3,'Working on fix.\n<!-- loop:continue -->');
+  await until(()=>runtime.status(id).state==='paused');
+  assert.equal(runtime.status(id).run.reason,null);
+  const srcs2=store.sources(id);
+  store.record(id,srcs2.at(-1).sequence,'## Rev 3',{
+    findings:[{id:'f-manual-pause',kind:'new',summary:'Another wrong claim.',sourceIds:[srcs2.at(-1).uid],evidenceIds:[]}],
+    questions:[],nextDirections:[]
+  });
+  void run.verify();
+  await until(()=>releaseVerifier!==null);
+  const thirdRelease=releaseVerifier;releaseVerifier=null;
+  thirdRelease('contradicted');
+  await until(()=>store.latestVerifications(id).some(v=>v.claim_id==='f-manual-pause'));
+  for(let i=0;i<20;i++)await tick();
+  assert.equal(runtime.status(id).state,'paused','manual pause must NEVER auto-resume on contradiction');
+  assert.equal(host.turns.filter(x=>x.isThinker).length,3);
+
+  // Resume manually, then test Negative control 3: usage_limit_guard pause MUST NOT auto-resume on contradiction!
+  await runtime.control(id,'resume');
+  const t4=await until(()=>host.turns.filter(x=>x.isThinker)[3]);
+  // Trigger usage_limit_guard pause (usedPercent 85 >= maxUsagePercent 80)
+  host.emit('notification',{method:'account/rateLimits/updated',params:{rateLimits:{limitId:'codex',primary:{usedPercent:85}}}});
+  host.complete(t4,'Near usage cap.\n<!-- loop:continue -->');
+  await until(()=>runtime.status(id).state==='paused'&&runtime.status(id).run.reason==='usage_limit_guard');
+  const srcs3=store.sources(id);
+  store.record(id,srcs3.at(-1).sequence,'## Rev 4',{
+    findings:[{id:'f-usage-pause',kind:'new',summary:'Claim under usage guard.',sourceIds:[srcs3.at(-1).uid],evidenceIds:[]}],
+    questions:[],nextDirections:[]
+  });
+  const resumedUnderUsage=await run.maybeResumeForContradiction(store.latest(id).sequence,[{claimId:'f-usage-pause',verdict:'contradicted'}]);
+  assert.equal(resumedUnderUsage,false,'usage_limit_guard pause must NEVER auto-resume on contradiction');
+  assert.equal(runtime.status(id).state,'paused');
+
+  // Test cached immediate path in verifyLoop(): if a fresh continuous objective_answered pause hits a cached unseen contradiction, it also resumes!
+  run.usageGuard=null;run.reason=null;
+  await runtime.control(id,'resume');
+  const t5=await until(()=>host.turns.filter(x=>x.isThinker)[4]);
+  host.complete(t5,'Answer part 1.\n<!-- loop:complete -->');
+  const t6=await until(()=>host.turns.filter(x=>x.isThinker)[5]);
+  host.complete(t6,'Answer part 2.\n<!-- loop:complete -->');
+  await until(()=>runtime.status(id).state==='paused'&&runtime.status(id).run.reason==='objective_answered');
+  // Seed a prior verification row with matching claim_hash on an earlier revision that the thinker has NOT seen yet, then record a newer revision with that exact finding so verifyLoop hits immediate[]!
+  const srcs4=store.sources(id);
+  const reusedFinding={id:'f-cached-contra',kind:'new',summary:'Cached refuted claim',sourceIds:[srcs4.at(-1).uid],evidenceIds:[]};
+  store.record(id,srcs4.at(-1).sequence,'## Rev 5',{findings:[reusedFinding],questions:[],nextDirections:[]});
+  const rev5=store.latest(id);
+  // Save the verdict on an earlier revision (rev4) so rev5 has NO row for f-cached-contra and hits priorByHash -> immediate[]!
+  const rev4Seq=store.db.prepare('SELECT sequence FROM revisions WHERE session_id=? ORDER BY sequence DESC LIMIT 1 OFFSET 1').get(id).sequence;
+  const {digest}=await import('../native/store.mjs');
+  const cHash=digest({id:reusedFinding.id,summary:reusedFinding.summary,sourceIds:reusedFinding.sourceIds,evidenceIds:reusedFinding.evidenceIds});
+  store.saveVerifications(id,rev4Seq,[{claimId:'f-cached-contra',verdict:'contradicted',rationale:'Cached contradiction.',citedSources:reusedFinding.sourceIds,citedEvidence:[],claimHash:cHash}]);
+  await run.verify();
+  const t7=await until(()=>host.turns.filter(x=>x.isThinker)[6]);
+  assert.ok(t7,'cached immediate contradiction in verifyLoop must also auto-resume objective_answered continuous pause');
+  assert.equal(runtime.status(id).state,'running');
+  assert.match(thinkerPrompts[6],/f-cached-contra/);
+  await runtime.control(id,'stop');
+});
+
+// -----------------------------------------------------------------------------
+// Wave 4 P1 (53423a21): Ghost verdicts cleared from effectiveVerifications, search, and compaction restatement while preserved losslessly
+// -----------------------------------------------------------------------------
+test('53423a21: retiring a contradicted claim removes it from effectiveVerifications, restores source trust tier in search, and omits it from compacted thinker restatement while preserving historical rows',async t=>{
+  const dir=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'adhd-w4-ghost-'));
+  const store=new Store(dir);
+  let runtime=null;
+  t.after(async()=>{if(runtime)await runtime.close();store.close();rmSync(dir,{recursive:true,force:true});});
+
+  const sid=store.prepare({goal:'Eliminate ghost verdicts after claim retirement',context:'ctx',requestId:'w4-ghost-1'});
+  const s1=store.source(sid,{turnId:'g-1',threadId:'th',thinker:1,round:1,model:'m',text:'hypernova measured throughput is 500 ops/sec.'});
+  const s2=store.source(sid,{turnId:'g-2',threadId:'th',thinker:1,round:2,model:'m',text:'hypernova hypernova hypernova unverified baseline notes.'});
+
+  // Rev 1: tracker misstates s1 as 5 ops/sec -> verifier marks claim-bad as contradicted -> s1 drops to tier 4 behind unverified s2
+  store.record(sid,s1.sequence,'## Rev 1',{
+    findings:[{id:'claim-bad',kind:'new',summary:'hypernova throughput is 5 ops/sec.',sourceIds:[s1.uid],evidenceIds:[]}],
+    questions:[],nextDirections:[]
+  });
+  const rev1=store.latest(sid);
+  store.saveVerifications(sid,rev1.sequence,[{claimId:'claim-bad',verdict:'contradicted',rationale:'s1 states 500 ops/sec, not 5.',citedSources:[s1.uid],citedEvidence:[]}]);
+  assert.deepEqual(store.effectiveVerifications(sid).map(v=>v.claim_id),['claim-bad']);
+  const beforeSearch=store.search({query:'hypernova',recordType:'round',sessionId:sid});
+  assert.equal(beforeSearch.results[0].recordId,s2.uid,'contradicted s1 demoted to tier 4 behind unverified s2');
+  assert.equal(beforeSearch.results[1].recordId,s1.uid);
+  assert.equal(beforeSearch.results[1].verdict,'contradicted');
+
+  // Rev 2 retires claim-bad and replaces it with claim-good citing THE SAME source s1!
+  store.record(sid,s2.sequence,'## Rev 2',{
+    findings:[{id:'claim-good',kind:'correction',summary:'hypernova throughput is 500 ops/sec.',sourceIds:[s1.uid],evidenceIds:[]}],
+    questions:[],nextDirections:[]
+  });
+  const rev2=store.latest(sid);
+  // While Rev 2 is unverified, watermark-race window retains claim-bad
+  assert.deepEqual(store.effectiveVerifications(sid).map(v=>v.claim_id),['claim-bad'],'unverified-revision window preserves Rev 1 verdict');
+
+  // Once Rev 2 is verified, retired claim-bad disappears from effectiveVerifications and s1 jumps from tier 4 to tier 0!
+  store.saveVerifications(sid,rev2.sequence,[{claimId:'claim-good',verdict:'supported',rationale:'Matches s1 verbatim (500 ops/sec).',citedSources:[s1.uid],citedEvidence:[]}]);
+  const eff=store.effectiveVerifications(sid);
+  assert.deepEqual(eff.map(v=>[v.claim_id,v.verdict]),[['claim-good','supported']],'retired claim-bad must be excluded from effectiveVerifications');
+  const afterSearch=store.search({query:'hypernova',recordType:'round',sessionId:sid});
+  assert.equal(afterSearch.results[0].recordId,s1.uid,'restored s1 must rank tier 0 above unverified s2');
+  assert.equal(afterSearch.results[0].verdict,'supported');
+  // Lossless additive guarantee: historical verifications table & document preserve BOTH rows!
+  const allHist=store.verifications(sid);
+  assert.equal(allHist.length,2,'all historical verification rows remain preserved in SQLite');
+  assert.ok(allHist.some(v=>v.claim_id==='claim-bad'&&v.verdict==='contradicted'));
+  assert.match(store.document(sid),/claim-bad.*contradicted/);
+  assert.match(store.document(sid),/claim-good.*supported/);
+
+  // Compacted thinker restatement must omit retired claim-bad and include only active claim-good!
+  let host;const prompts=[];
+  class CompactRestateHost extends EventEmitter{
+    constructor(){super();this.closed=false;this.threads=[];this.turns=[];host=this;}
+    async initialize(){this.account={type:'chatgpt'};return this;}
+    validate(){}
+    async thread(choice){const a={threadId:'crh-'+this.threads.length,model:choice.modelId,modelProvider:'openai',serviceTier:choice.speedId,reasoningEffort:choice.reasoning};this.threads.push(a);return a;}
+    async request(method,p){
+      if(method==='turn/interrupt')return {};
+      const turn={id:'crht-'+this.turns.length,p,done:false,isThinker:!p.outputSchema};
+      this.turns.push(turn);
+      if(turn.isThinker)prompts.push(p.input[0].text);
+      return {turn:{id:turn.id,status:'inProgress'}};
+    }
+    complete(turn,text){
+      turn.done=true;
+      this.emit('notification',{method:'item/completed',params:{threadId:turn.p.threadId,turnId:turn.id,item:{type:'agentMessage',id:turn.id+'-i',text}}});
+      this.emit('notification',{method:'turn/completed',params:{threadId:turn.p.threadId,turn:{id:turn.id,status:'completed'}}});
+    }
+    async close(){this.closed=true;return {confirmed:true};}
+  }
+  runtime=new Runtime(store,{clientFactory:()=>new CompactRestateHost()});
+  runtime.start(sid,{thinkers:[{modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],continuous:true});
+  const rt1=await until(()=>host?.turns.find(x=>x.isThinker));
+  // Trigger contextCompaction before round 2 so round 2 restates all effectiveVerifications!
+  host.emit('notification',{method:'item/completed',params:{threadId:rt1.p.threadId,turnId:rt1.id,item:{type:'contextCompaction',id:'cmp-1'}}});
+  host.complete(rt1,'Round 1 post-retirement.\n<!-- loop:continue -->');
+  await until(()=>host.turns.filter(x=>x.isThinker)[1]);
+  assert.match(prompts[1],/restated because earlier history was compacted/);
+  assert.match(prompts[1],/claim-good/,'compacted restatement must include active claim-good');
+  assert.doesNotMatch(prompts[1],/claim-bad/,'compacted restatement must omit retired claim-bad');
+  await runtime.control(sid,'stop');
+});
+
+// -----------------------------------------------------------------------------
+// Wave 4 P1 (27929fad): Concurrent HostRouter.close() during initialize()/ensureHost() + unconfirmed retention
+// -----------------------------------------------------------------------------
+test('27929fad: concurrent HostRouter.close() during initialize() and ensureHost() closes in-flight hosts, retains unconfirmed closes, and blocks false confirmation',async ()=>{
+  // Case 1: Concurrent close() during HostRouter.initialize() closes newly initialized host and leaves hosts empty
+  let releaseInit,closedHost=false,secondStarted=false;
+  const initStarted=new Promise(r=>{releaseInit=r;});
+  let unblockHostInit;
+  const hostInitGate=new Promise(r=>{unblockHostInit=r;});
+  const slowCodex=Object.assign(new EventEmitter(),{
+    async initialize(){releaseInit();await hostInitGate;this.account={type:'chatgpt'};return this;},
+    async close(){closedHost=true;return {confirmed:true};}
+  });
+  const router1=new HostRouter({
+    codexFactory:()=>slowCodex,
+    claudeFactory:()=>{secondStarted=true;throw new Error('must never start second backend after close');}
+  });
+  const initP=router1.initialize({backends:['codex','claude']});
+  await initStarted;
+  const closeP=router1.close();
+  unblockHostInit();
+  await assert.rejects(initP,e=>e.code==='HOST_CLOSED');
+  const closeRes1=await closeP;
+  assert.equal(closeRes1.confirmed,true);
+  assert.equal(closedHost,true,'newly initialized host must be closed on concurrent router.close()');
+  assert.equal(router1.hosts.size,0,'closed router must not retain admitted hosts');
+  assert.equal(secondStarted,false,'non-started backends must never initialize after close()');
+
+  // Case 2: Non-strict catalog initialize() also aborts cleanly on concurrent close() without continuing to next backend
+  let catRelease,catSecondStarted=false,catClosed=false;
+  const catStarted=new Promise(r=>{catRelease=r;});
+  let unblockCat;
+  const catGate=new Promise(r=>{unblockCat=r;});
+  const routerCat=new HostRouter({
+    codexFactory:()=>Object.assign(new EventEmitter(),{
+      async initialize(){catRelease();await catGate;this.account={type:'chatgpt'};return this;},
+      async close(){catClosed=true;return {confirmed:true};}
+    }),
+    claudeFactory:()=>{catSecondStarted=true;return Object.assign(new EventEmitter(),{async initialize(){return this;},async close(){return {confirmed:true};}});}
+  });
+  const catInitP=routerCat.initialize();
+  await catStarted;
+  const catCloseP=routerCat.close();
+  unblockCat();
+  await assert.rejects(catInitP,e=>e.code==='HOST_CLOSED');
+  assert.equal((await catCloseP).confirmed,true);
+  assert.equal(catClosed,true);
+  assert.equal(catSecondStarted,false,'catalog initialize() must not swallow HOST_CLOSED and start subsequent backends');
+
+  // Case 3: Unconfirmed close during ensureHost() is retained in retiredHosts so router.close() returns confirmed:false until retry confirms!
+  let codexNum=0,confirmSecond=false,closeCalls=0,rebindStartedResolve,unblockRebind;
+  const rebindStarted=new Promise(r=>{rebindStartedResolve=r;});
+  const rebindGate=new Promise(r=>{unblockRebind=r;});
+  const router2=new HostRouter({
+    codexFactory:()=>{
+      const n=++codexNum;
+      return Object.assign(new EventEmitter(),{
+        async initialize(){
+          if(n===2){rebindStartedResolve();await rebindGate;}
+          this.account={type:'chatgpt'};return this;
+        },
+        async close(){
+          if(n===1)return {confirmed:true};
+          closeCalls++;
+          return {confirmed:confirmSecond};
+        }
+      });
+    },
+    claudeFactory:()=>Object.assign(new EventEmitter(),{async initialize(){return this;},async close(){return {confirmed:true};}})
+  });
+  await router2.initialize({backends:['codex']});
+  router2.codex.emit('disconnect',new Error('dropped'));
+  await tick();
+  const ensureP=router2.ensureHost('codex');
+  await rebindStarted;
+  const closeFirstP=router2.close();
+  unblockRebind();
+  await assert.rejects(ensureP,e=>e.code==='HOST_CLOSED');
+  const rFirst=await closeFirstP;
+  assert.equal(rFirst.confirmed,false,'unconfirmed in-flight ensureHost close must cause router.close() to report confirmed:false');
+  assert.equal(router2.retiredHosts.size,1,'unconfirmed in-flight host must be retained in retiredHosts');
+  assert.equal(closeCalls,1,'must not double-close in the same close cycle');
+
+  // Follow-up retry once process exits confirms and clears retiredHosts
+  confirmSecond=true;
+  const rRetry=await router2.close();
+  assert.equal(rRetry.confirmed,true,'follow-up router.close() must retry retiredHosts and confirm');
+  assert.equal(router2.retiredHosts.size,0);
+  assert.equal(closeCalls,2);
+});
+
+// -----------------------------------------------------------------------------
+// Wave 4 P1 (27929fad): Retryable close() after deadline timeout across CodexClient, ClaudeHost/Thread, and AcpHost/Thread
+// -----------------------------------------------------------------------------
+test('27929fad: timed-out backend close() clears cached promise, retains unconfirmed threads, and succeeds on retry across Codex, Claude, and ACP',async t=>{
+  const dir=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'adhd-w4-retry-close-'));
+  const stubbornScript=path.join(dir,'stubborn.mjs');
+  writeFileSync(stubbornScript,'setInterval(()=>{},1000);\n');
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+
+  // 1. CodexClient.close(): first call times out unconfirmed, clears closePromise, second call immediately kills & confirms!
+  const codexProc=spawn(process.execPath,[stubbornScript],{windowsHide:true,stdio:['pipe','pipe','pipe']});
+  t.after(()=>{try{codexProc.kill('SIGKILL');}catch{}});
+  const codex=Object.assign(Object.create(CodexClient.prototype),{
+    proc:codexProc,closing:false,closed:false,closePromise:null,closeAttempted:false,closeForceMs:4000,closeDeadlineMs:80
+  });
+  const c1=await codex.close();
+  assert.equal(c1.confirmed,false,'initial short-deadline close must time out unconfirmed');
+  assert.equal(codex.closePromise,null,'unconfirmed timeout must NOT remain permanently cached on closePromise');
+  assert.equal(alive(codexProc.pid),true);
+  const c2=await codex.close({deadlineMs:5000});
+  assert.equal(c2.confirmed,true,'follow-up CodexClient.close() must re-signal termination and confirm');
+  assert.equal(alive(codexProc.pid),false,'Codex process must be dead after retry close');
+
+  // 2. ClaudeHost / ClaudeThread: first close times out unconfirmed, RETAINS thread in host.threads, second close kills & confirms!
+  const claudeHost=await new ClaudeHost({exe:process.execPath,exeArgs:[stubbornScript],closeForceMs:4000,closeDeadlineMs:80}).initialize();
+  t.after(async()=>{claudeHost.closeDeadlineMs=5000;await claudeHost.close();});
+  const ct=await claudeHost.thread(opus,'sys');
+  const claudePid=claudeHost.threads.get(ct.threadId).proc.pid;
+  assert.equal(alive(claudePid),true);
+  const cl1=await claudeHost.close();
+  assert.equal(cl1.confirmed,false);
+  assert.equal(claudeHost.threads.size,1,'ClaudeHost.close() must retain unconfirmed threads instead of deleting them');
+  claudeHost.closeDeadlineMs=5000;
+  const cl2=await claudeHost.close();
+  assert.equal(cl2.confirmed,true,'follow-up ClaudeHost.close() must retry retained thread and confirm');
+  assert.equal(claudeHost.threads.size,0);
+  assert.equal(alive(claudePid),false);
+
+  // 3. AcpHost / AcpThread: first close times out unconfirmed, RETAINS thread in host.threads, second close kills & confirms!
+  const acpHost=await new AcpHost({
+    commands:{devin:{command:process.execPath,args:[fakeAcp]}},
+    env:{...process.env,FAKE_ACP_STUBBORN:'1'},
+    cwd:dir,closeForceMs:4000,closeDeadlineMs:80
+  }).initialize();
+  t.after(async()=>{acpHost.closeDeadlineMs=5000;await acpHost.close();});
+  const at=await acpHost.thread({backend:'devin',modelId:'swe-2',speedId:'standard',reasoning:'default'},'sys');
+  const acpPid=acpHost.threads.get(at.threadId).proc.pid;
+  assert.equal(alive(acpPid),true);
+  const ac1=await acpHost.close();
+  assert.equal(ac1.confirmed,false);
+  assert.equal(acpHost.threads.size,1,'AcpHost.close() must retain unconfirmed threads');
+  acpHost.closeDeadlineMs=5000;
+  const ac2=await acpHost.close();
+  assert.equal(ac2.confirmed,true,'follow-up AcpHost.close() must retry retained thread and confirm');
+  assert.equal(acpHost.threads.size,0);
+  assert.equal(alive(acpPid),false);
+});
+
+// -----------------------------------------------------------------------------
+// Wave 4 P1 (27929fad): Runtime admission fences + MCP ordered shutdown
+// -----------------------------------------------------------------------------
+test('27929fad: Runtime rejects start, recover_recording, evidence, and catalog once shutdown begins and mcp.mjs drains web and requests before runtime.close and store.close',async t=>{
+  const dir=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'adhd-w4-rt-gate-'));
+  const store=new Store(dir);
+  let unblockClose;
+  const closeGate=new Promise(r=>{unblockClose=r;});
+  class SlowCloseHost extends EventEmitter{
+    async initialize(){this.account={type:'chatgpt'};return this;}
+    validate(){}
+    catalog(){return {verified:true,backends:[],models:[]};}
+    async thread(choice){return {threadId:'sc-t',model:choice.modelId,modelProvider:'openai',serviceTier:choice.speedId,reasoningEffort:choice.reasoning};}
+    async request(method){
+      if(method==='turn/interrupt')return {};
+      return {turn:{id:'sc-turn',status:'inProgress'}};
+    }
+    async close(){await closeGate;return {confirmed:true};}
+  }
+  const runtime=new Runtime(store,{clientFactory:()=>new SlowCloseHost()});
+  t.after(async()=>{unblockClose?.();await runtime.close();store.close();rmSync(dir,{recursive:true,force:true});});
+
+  const id1=store.prepare({goal:'Active run during close',context:'ctx',requestId:'w4-gate-1'});
+  const id2=store.prepare({goal:'Late start during close',context:'ctx',requestId:'w4-gate-2'});
+  runtime.start(id1,{thinkers:[{modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],continuous:true});
+  await until(()=>runtime.status(id1).state==='running');
+
+  // Start Runtime.close() (now blocked in SlowCloseHost.close())
+  const closeP1=runtime.close();
+  const closeP2=runtime.close();
+  assert.equal(closeP1,closeP2,'Runtime.close() must be idempotent');
+  assert.equal(runtime.closing,true);
+
+  // Negative controls while closing: start(), control('recover_recording'), catalog(), and evidence() MUST fail closed immediately!
+  assert.throws(()=>runtime.start(id2,{thinkers:[{modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],maxRounds:1,maxMinutes:1}),e=>e.code==='RUNTIME_CLOSED');
+  assert.equal(store.run(id2),null,'rejected start during close must not reserve a run in SQLite');
+  await assert.rejects(runtime.control(id1,'recover_recording'),e=>e.code==='RUNTIME_CLOSED');
+  await assert.rejects(runtime.catalog(),e=>e.code==='RUNTIME_CLOSED');
+  assert.throws(()=>runtime.evidence(id1,{requestId:'ev-late',expectedInputRevision:1,text:'x',provenance:'p',sourceRevision:'r',observedAt:'2026-12-18T10:00:00Z',status:'observed'}),e=>e.code==='RUNTIME_CLOSED');
+
+  unblockClose();
+  await closeP1;
+  assert.equal(runtime.closed,true);
+  // Still closed after shutdown finishes
+  assert.throws(()=>runtime.start(id2,{thinkers:[{modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],maxRounds:1,maxMinutes:1}),e=>e.code==='RUNTIME_CLOSED');
+  await assert.rejects(runtime.catalog(),e=>e.code==='RUNTIME_CLOSED');
+
+  // Verify mcp.mjs shutdown ordering in real child process under in-flight request + immediate EOF
+  const mcpDir=path.join(dir,'mcp-shutdown');
+  const mcpPath=fileURLToPath(new URL('../native/mcp.mjs',import.meta.url));
+  const {readFileSync}=await import('node:fs');
+  const mcpSrc=readFileSync(mcpPath,'utf8');
+  const closeFn=mcpSrc.slice(mcpSrc.indexOf('async function close()'));
+  assert.ok(closeFn.indexOf('web.close()')<closeFn.indexOf('requests')&&closeFn.indexOf('requests')<closeFn.indexOf('runtime.close()')&&closeFn.indexOf('runtime.close()')<closeFn.indexOf('store.close()'),'mcp.mjs close() must execute web.close -> drain requests -> runtime.close -> store.close');
+
+  const cp=spawn(process.execPath,[mcpPath],{env:{...process.env,GOAL_LOOP_DATA:mcpDir},windowsHide:true,stdio:['pipe','pipe','pipe']});
+  let stderr='';cp.stderr.on('data',c=>{stderr+=c.toString('utf8');});
+  cp.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{}})+'\n');
+  cp.stdin.write(JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'goal_loop_start',arguments:{requestId:'mcp-sd-1',goal:'Shutdown ordering test',configuration:{thinkers:[{backend:'openai:nonexistent-sd',modelId:'m'}],maxRounds:1,maxMinutes:1}}}})+'\n');
+  cp.stdin.end();
+  const code=await new Promise(r=>cp.once('close',r));
+  assert.equal(code,0,'MCP process must exit cleanly (0) without SQLite teardown race: '+stderr);
+  assert.doesNotMatch(stderr,/database is not open|ERR_SQLITE/i);
+});
+
+// -----------------------------------------------------------------------------
+// Wave 4 P1 (27929fad): checkCodexPlan() enforces rateLimitReachedType on boot and replacement rebind
+// -----------------------------------------------------------------------------
+test('27929fad: checkCodexPlan rejects boot and replacement Codex rebind when rateLimitReachedType is truthy and allowCredits is false',async t=>{
+  // 1. Initial boot negative control: usedPercent=35 (<100), ordinaryUsageAllowed=true, rateLimitReachedType='weekly'
+  const dir1=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'adhd-w4-codex-boot-'));
+  const store1=new Store(dir1);
+  let bootTurns=0;
+  class BootRateLimitedCodex extends EventEmitter{
+    async initialize(){this.account={type:'chatgpt'};return this;}
+    validate(){}
+    catalog(){return {source:'fake codex',capabilities:{},models:[{id:'gpt-6-astra',speeds:[{id:'priority'}],efforts:['max']}]};}
+    async rateLimits(){return {rateLimits:{limitId:'codex',primary:{usedPercent:35},rateLimitReachedType:'weekly'},ordinaryUsageAllowed:true};}
+    async thread(choice){return {threadId:'bl-1',model:choice.modelId,modelProvider:'openai',serviceTier:choice.speedId,reasoningEffort:choice.reasoning};}
+    async request(method){
+      if(method==='turn/interrupt')return {};
+      bootTurns++;
+      return {turn:{id:'bl-t',status:'inProgress'}};
+    }
+    async close(){return {confirmed:true};}
+  }
+  const rt1=new Runtime(store1,{clientFactory:()=>new BootRateLimitedCodex()});
+  let rt1Ok=null;
+  const sid1=store1.prepare({goal:'Block boot on rateLimitReachedType',context:'ctx',requestId:'w4-rl-boot'});
+  t.after(async()=>{if(rt1Ok)await rt1Ok.close();await rt1.close();store1.close();rmSync(dir1,{recursive:true,force:true});});
+
+  rt1.start(sid1,{thinkers:[{backend:'codex',modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],maxRounds:1,maxMinutes:1,allowCredits:false});
+  await rt1.runs.get(sid1).task;
+  const st1=rt1.status(sid1);
+  assert.equal(st1.state,'failed');
+  assert.match(st1.run.error||'',/usage limit reached|purchased credits/i);
+  assert.equal(bootTurns,0,'boot with rateLimitReachedType and allowCredits=false must NEVER reach turn/start');
+
+  // Positive control: allowCredits: true permits boot even with rateLimitReachedType
+  const sid1Ok=store1.prepare({goal:'Allow boot when allowCredits is true',context:'ctx',requestId:'w4-rl-boot-ok'});
+  let okTurns=0;
+  class BootAllowedCodex extends EventEmitter{
+    async initialize(){this.account={type:'chatgpt'};return this;}
+    validate(){}
+    async rateLimits(){return {rateLimits:{limitId:'codex',primary:{usedPercent:35},rateLimitReachedType:'weekly'},ordinaryUsageAllowed:true};}
+    async thread(choice){return {threadId:'bla-'+Math.random(),model:choice.modelId,modelProvider:'openai',serviceTier:choice.speedId,reasoningEffort:choice.reasoning};}
+    async request(method,p){
+      if(method==='turn/interrupt')return {};
+      okTurns++;
+      const turnId='bla-t-'+okTurns;
+      setImmediate(()=>{
+        const text=p.outputSchema?JSON.stringify({markdown:'## OK',feedback:{findings:[],questions:[],nextDirections:[]}}):'Allowed.\n<!-- loop:complete -->';
+        this.emit('notification',{method:'item/completed',params:{threadId:p.threadId,turnId,item:{type:'agentMessage',id:turnId+'-i',text}}});
+        this.emit('notification',{method:'turn/completed',params:{threadId:p.threadId,turn:{id:turnId,status:'completed'}}});
+      });
+      return {turn:{id:turnId,status:'inProgress'}};
+    }
+    async close(){return {confirmed:true};}
+  }
+  rt1Ok=new Runtime(store1,{clientFactory:()=>new BootAllowedCodex()});
+  rt1Ok.start(sid1Ok,{thinkers:[{backend:'codex',modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],maxRounds:1,maxMinutes:1,allowCredits:true});
+  await rt1Ok.runs.get(sid1Ok).task;
+  assert.ok(okTurns>=1,'allowCredits:true must permit Codex turn despite rateLimitReachedType');
+
+  // 2. Replacement rebind negative control: Instance #1 healthy -> disconnects -> Instance #2 has usedPercent=20 + rateLimitReachedType='five_hour'
+  const dir2=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'adhd-w4-codex-rebind-rl-'));
+  const store2=new Store(dir2);
+  let codexCount=0,rebindTurns=0;
+  class RebindRateLimitedCodex extends EventEmitter{
+    constructor(){super();this.n=++codexCount;this.closed=false;}
+    async initialize(){this.account={type:'chatgpt'};return this;}
+    validate(){}
+    catalog(){return {source:'fake codex',capabilities:{},models:[{id:'gpt-6.1-terra',speeds:[{id:'priority'}],efforts:['max']}]};}
+    async thread(choice){
+      if(this.closed)throw new Error('Codex host is disconnected');
+      return {threadId:`rlr-${this.n}-${Math.random()}`,model:choice.modelId,modelProvider:'openai',serviceTier:choice.speedId,reasoningEffort:choice.reasoning};
+    }
+    async request(method){
+      if(this.closed)throw new Error('Codex host is disconnected');
+      if(method==='account/rateLimits/read'){
+        if(this.n===1)return {rateLimits:{limitId:'codex',primary:{usedPercent:10}},ordinaryUsageAllowed:true};
+        return {rateLimitsByLimitId:{codex:{limitId:'codex',primary:{usedPercent:20},rateLimitReachedType:'five_hour'}},ordinaryUsageAllowed:true};
+      }
+      if(method==='turn/interrupt')return {};
+      if(this.n===1){
+        setImmediate(()=>{this.closed=true;this.emit('disconnect',new Error('Codex dropped'));});
+        return {turn:{id:'rlr-t1',status:'inProgress'}};
+      }
+      rebindTurns++;
+      throw new Error('turn/start must NEVER be called on rate-limited replacement Codex host');
+    }
+    async release(){}
+    async close(){this.closed=true;return {confirmed:true};}
+  }
+  const rt2=new Runtime(store2,{
+    clientFactory:o=>new HostRouter({
+      ...o,
+      codexFactory:()=>new RebindRateLimitedCodex(),
+      claudeFactory:o2=>new ClaudeHost({...o2,exe:process.execPath,exeArgs:[fakeClaude]})
+    })
+  });
+  const sid2=store2.prepare({goal:'Block replacement rebind on rateLimitReachedType',context:'ctx',requestId:'w4-rl-rebind'});
+  t.after(async()=>{await rt2.close();store2.close();rmSync(dir2,{recursive:true,force:true});});
+
+  rt2.start(sid2,{thinkers:[opus],tracker:terra,verifier:terra,continuous:true,allowCredits:false,recorderRetries:1});
+  await untilReal(()=>codexCount>=2&&rt2.status(sid2).run?.recorder?.status==='blocked');
+  assert.match(rt2.status(sid2).run.recorder.error||'',/usage limit reached|purchased credits/i);
+  assert.equal(rebindTurns,0,'rate-limited replacement Codex host must NEVER reach turn/start');
+  await rt2.control(sid2,'stop');
 });

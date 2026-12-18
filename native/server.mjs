@@ -3,6 +3,7 @@ import {readFileSync} from 'node:fs';
 import studioHTML from '../worker/ui.js';
 import {readSeed} from './tools.mjs';
 import {configuration as validateConfiguration} from './runtime.mjs';
+import {DEFAULT_TRANSPORT_LIMIT,SEED_START_TRANSPORT_LIMIT,EVIDENCE_HTTP_TRANSPORT_LIMIT} from './fs-io.mjs';
 
 const script=readFileSync(new URL('./browser.js',import.meta.url),'utf8');
 // The shared view exposes an explicit native adapter; it never rewrites its DOM.
@@ -11,7 +12,9 @@ const nativeTemplate=studioHTML;
 const html=nativeTemplate.replace('</head>','<link rel="stylesheet" href="/native-assets/katex.min.css"><script src="/native-assets/renderer.js"></script></head>').replace('</body>','<script>'+script+'</script></body>');
 export async function serve(runtime,{port=0}={}){
   let origin,catalogPromise;
+  const inflight=new Set();
   const server=createServer(async(req,res)=>{
+    let release;const done=new Promise(r=>{release=r;});inflight.add(done);
     const send=(status,body,type='application/json')=>{res.writeHead(status,{'content-type':type,'cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'no-referrer','content-security-policy':"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; connect-src 'self'"});res.end(type==='application/json'?JSON.stringify(body):body);};
     try{
       if(req.headers.host!==new URL(origin).host||(req.headers.origin&&req.headers.origin!==origin))return send(403,{error:'Origin not permitted'});
@@ -33,7 +36,7 @@ export async function serve(runtime,{port=0}={}){
       }
       if(req.method!=='POST')return send(404,{error:'Not found'});
       if(req.headers.origin!==origin||!req.headers['content-type']?.includes('application/json'))return send(403,{error:'Same-origin JSON requests required'});
-      const maxBody=url.pathname==='/api/runtime/evidence-upload'?28*1024*1024:600000;
+      const maxBody=url.pathname==='/api/runtime/evidence-upload'?EVIDENCE_HTTP_TRANSPORT_LIMIT:url.pathname==='/api/runtime/start'?SEED_START_TRANSPORT_LIMIT:DEFAULT_TRANSPORT_LIMIT;
       const chunks=[];let receivedBytes=0;for await(const chunk of req){receivedBytes+=chunk.length;if(receivedBytes>maxBody)throw new Error('Request too large');chunks.push(chunk);}
       const input=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks,receivedBytes)));let result;
       if(url.pathname==='/api/tools'&&input.name==='session_status')result=runtime.status(input.arguments?.sessionId,{includeDrafts:true});
@@ -64,9 +67,10 @@ export async function serve(runtime,{port=0}={}){
       else return send(404,{error:'Unknown operation'});
       return send(200,result);
     }catch(e){send(400,{error:e.message});}
+    finally{inflight.delete(done);release();}
   });
   server.requestTimeout=30000;server.keepAliveTimeout=30000;server.headersTimeout=35000;
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'127.0.0.1',resolve);});
   origin=`http://127.0.0.1:${server.address().port}`;
-  return {origin,url:id=>`${origin}/?session=${encodeURIComponent(id)}`,close:()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();})};
+  return {origin,url:id=>`${origin}/?session=${encodeURIComponent(id)}`,close:async()=>{await new Promise(resolve=>{server.close(resolve);server.closeAllConnections();});await Promise.allSettled([...inflight]);}};
 }

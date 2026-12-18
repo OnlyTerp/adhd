@@ -265,7 +265,8 @@ test('the API key goes only in the Bearer header, never into receipt, catalog, a
   assert.deepEqual(host.account, {type: 'openai-compatible', endpoint: 'fake', baseUrl: new URL(server.url).host});
   assert.deepEqual(c.capabilities, {toolFree: 'by-construction', usageMeter: 'tokens', billing: 'local', structuredOutput: 'prompted', compaction: 'own'});
   assert.equal(c.backend, 'openai:fake');
-  assert.deepEqual(c.models, [{id: MODEL, label: MODEL, efforts: ['default'], speeds: [{id: 'standard', label: 'Standard'}], contextTokens: 32768}]);
+  assert.deepEqual(c.models, [{id: MODEL, label: MODEL, efforts: ['default'], maximumReasoning: {value: 'default'}, speeds: [{id: 'standard', label: 'Standard'}], contextTokens: 32768}]);
+  for (const m of c.models) host.validate({backend: c.backend, modelId: m.id, speedId: m.speeds[0].id, reasoning: m.maximumReasoning.value});
   const missing = await new OpenAICompatibleHost(endpoint(server.url), {env: {}}).initialize();
   t.after(() => missing.close());
   const ev = []; missing.on('notification', m => ev.push(m));
@@ -363,4 +364,32 @@ test('a key-less endpoint on the private network may use http; local billing mus
   assert.throws(() => parseEndpoints([{...base, baseUrl: 'http://192.168.1.20:11434/v1', apiKeyEnv: 'K'}]), /must use https/);
   assert.throws(() => parseEndpoints([{...base, baseUrl: 'http://8.8.8.8/v1'}]), /must use https/);
   assert.throws(() => parseEndpoints([{...base, baseUrl: 'https://api.example.com/v1'}]), /billing 'local' is only for/);
+});
+
+test('catalog emits highest ranked maximumReasoning accepted by validate()', async t => {
+  const host = await new OpenAICompatibleHost({
+    name: 'ranked',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    billing: 'local',
+    models: [
+      {id: 'm-default', contextTokens: 8192},
+      {id: 'm-high', contextTokens: 8192, efforts: ['low', 'high', 'medium']},
+      {id: 'm-xhigh', contextTokens: 8192, efforts: ['medium', 'xhigh', 'high']},
+      {id: 'm-max', contextTokens: 8192, efforts: ['low', 'max', 'xhigh']},
+      {id: 'm-custom', contextTokens: 8192, efforts: ['fast', 'deep']},
+    ],
+  }, {fetch: async () => { throw new Error('no network'); }}).initialize();
+  t.after(() => host.close());
+  const cat = host.catalog();
+  const byId = Object.fromEntries(cat.models.map(m => [m.id, m.maximumReasoning?.value]));
+  assert.deepEqual(byId, {
+    'm-default': 'default',
+    'm-high': 'high',
+    'm-xhigh': 'xhigh',
+    'm-max': 'max',
+    'm-custom': 'deep',
+  });
+  for (const m of cat.models) {
+    host.validate({backend: cat.backend, modelId: m.id, speedId: m.speeds[0].id, reasoning: m.maximumReasoning.value});
+  }
 });

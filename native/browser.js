@@ -16,7 +16,7 @@ const stateText=st=>stateNames[st]||String(st||'').replaceAll('_',' ').replace(/
 const verdictLabel=v=>({supported:'Supported',unsupported:'Unsupported',contradicted:'Contradicted',unverified:'Unverified'})[v]||'Unverified';
 const whenText=iso=>{const d=new Date(iso);return isNaN(d)?String(iso||''):d.toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});};
 const nf=n=>Number(n||0).toLocaleString();
-const modelText=id=>(catalogModels.find(m=>m.id===id)?.label)||String(id||'').replace(/^gpt-/i,'GPT-').replace(/-([a-z])/g,(m,c)=>' '+c.toUpperCase());
+const modelText=(id,backend)=>((backend?catalogModels.find(m=>m.id===id&&m.backend===backend):null)||catalogModels.find(m=>m.id===id))?.label||String(id||'').replace(/^gpt-/i,'GPT-').replace(/-([a-z])/g,(m,c)=>' '+c.toUpperCase());
 const tierText=t=>({priority:'Fast',default:'Standard',standard:'Standard',flex:'Flex'})[t]||t;
 const shortEvidenceId=uid=>String(uid||'').replace(/^evidence-/,'').slice(0,8);
 const inferBackend=item=>{if(item?.backend)return item.backend;const id=item?.modelId||item?.model||'';if(typeof id==='string'&&/^claude-/i.test(id))return 'claude';return 'codex';};
@@ -359,7 +359,7 @@ function nativeRender(result){
       const dot=document.createElement('i');st.append(dot,document.createTextNode(ts?tStat(ts):(live?'Waiting to start':stateText(r.state))));
       head.append(name,st);
       const backend=tr?.backend||tc.backend||(tr?.model||tc.modelId?inferBackend(tr||tc):'');
-      const model=tr?.model||tc.modelId?modelText(tr?.model||tc.modelId):'';
+      const model=tr?.model||tc.modelId?modelText(tr?.model||tc.modelId,backend):'';
       const effort=tr?.reasoningEffort||tc.reasoning||'';
       const rawTier=tr?.serviceTier||tc.speedId||'';
       const tier=rawTier&&rawTier!=='inherited'?tierText(rawTier):'';
@@ -375,7 +375,7 @@ function nativeRender(result){
   }
   if(tk||cfg?.tracker){
     const tkBackend=tk?.backend||cfg?.tracker?.backend||(tk?.model||cfg?.tracker?.modelId?inferBackend(tk||cfg?.tracker):'');
-    const tkModel=tk?.model||cfg?.tracker?.modelId?modelText(tk?.model||cfg?.tracker?.modelId):'';
+    const tkModel=tk?.model||cfg?.tracker?.modelId?modelText(tk?.model||cfg?.tracker?.modelId,tkBackend):'';
     const tkEffort=tk?.reasoningEffort||cfg?.tracker?.reasoning||'';
     const tkRawTier=tk?.serviceTier||cfg?.tracker?.speedId||'';
     const tkTier=tkRawTier&&tkRawTier!=='inherited'?tierText(tkRawTier):'';
