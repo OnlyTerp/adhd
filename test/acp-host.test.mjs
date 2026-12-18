@@ -36,7 +36,14 @@ test('profile, catalog, validation and receipt follow the backend contract', asy
   const c = host.catalog();
   assert.equal(c.backend, 'devin');
   assert.deepEqual(c.capabilities, {toolFree: 'detected', usageMeter: 'tokens', billing: 'free', structuredOutput: 'prompted', compaction: 'unknown'});
-  assert.deepEqual(c.models, [{id: 'swe-2', label: 'SWE-2', efforts: ['default'], speeds: [{id: 'standard', label: 'Standard'}]}, {id: 'swe-2-flash', label: 'SWE-2 Flash', efforts: ['default'], speeds: [{id: 'standard', label: 'Standard'}]}]);
+  assert.deepEqual(c.models, [
+    {id: 'swe-2', label: 'SWE-2', efforts: ['default'], maximumReasoning: {value: 'default'}, speeds: [{id: 'standard', label: 'Standard'}]},
+    {id: 'swe-2-flash', label: 'SWE-2 Flash', efforts: ['default'], maximumReasoning: {value: 'default'}, speeds: [{id: 'standard', label: 'Standard'}]}
+  ]);
+  for (const m of c.models) {
+    assert.equal(m.maximumReasoning.value, 'default');
+    host.validate({backend: 'devin', modelId: m.id, speedId: m.speeds[0].id, reasoning: m.maximumReasoning.value});
+  }
   host.validate(swe);
   assert.throws(() => host.validate({...swe, backend: 'claude'}), /not devin/);
   assert.throws(() => host.validate({modelId: 'swe-2', speedId: 'standard', reasoning: 'default'}), /not devin/);
@@ -259,4 +266,57 @@ test('pre-dispatch closed ACP thread tags threadClosed and turnEnded', async t =
     assert.equal(err.turnEnded, true);
     return /closed/.test(err.message);
   });
+});
+
+test('discoverCommand and AcpHost.initialize fail closed when executable is missing from PATH and hide uninstalled ACP from catalog', async t => {
+  const {discoverCommand} = await import('../native/acp.mjs');
+  const {HostRouter} = await import('../native/router.mjs');
+  const {OpenAICompatibleHost} = await import('../native/openai.mjs');
+  const {mkdtempSync, rmSync, writeFileSync, chmodSync} = await import('node:fs');
+
+  // 1. Missing from empty PATH -> throws clearly on all platforms (including Unix!)
+  assert.throws(() => discoverCommand('devin', {PATH: ''}), /not found on PATH|no devin\.exe/i);
+  // 2. Nonexistent GOAL_LOOP_DEVIN_EXE override -> fails closed
+  assert.throws(() => discoverCommand('devin', {PATH: '', GOAL_LOOP_DEVIN_EXE: path.join(cwd, 'definitely-missing-devin-bin')}), /missing or non-executable/i);
+  // 3. Valid GOAL_LOOP_DEVIN_EXE override -> resolves cleanly
+  assert.equal(discoverCommand('devin', {PATH: '', GOAL_LOOP_DEVIN_EXE: process.execPath}), process.execPath);
+
+  // 4. Executable present on custom PATH -> resolves cleanly (including relative PATH & relative override against child cwd!)
+  const workDir = mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP || tmpdir(), 'acp-cwd-rel-'));
+  const binDir = path.join(workDir, 'bin');
+  mkdirSync(binDir, {recursive: true});
+  t.after(() => rmSync(workDir, {recursive: true, force: true}));
+  const binName = process.platform === 'win32' ? 'fakeacpcli.exe' : 'fakeacpcli';
+  const binPath = path.join(binDir, binName);
+  writeFileSync(binPath, '#!/bin/sh\nexit 0\n');
+  if (process.platform !== 'win32') chmodSync(binPath, 0o755);
+  assert.equal(discoverCommand('fakeacpcli', {PATH: binDir}), binPath);
+  assert.equal(discoverCommand('fakeacpcli', {PATH: 'bin'}, workDir), binPath, 'relative PATH entry must resolve against launch cwd');
+  assert.equal(discoverCommand('fakeacpcli', {PATH: '', GOAL_LOOP_FAKEACPCLI_EXE: './bin/' + binName}, workDir), binPath, 'relative override must resolve against launch cwd');
+  const devinBinName = process.platform === 'win32' ? 'devin.exe' : 'devin';
+  const devinBinPath = path.join(binDir, devinBinName);
+  writeFileSync(devinBinPath, '#!/bin/sh\nexit 0\n');
+  if (process.platform !== 'win32') chmodSync(devinBinPath, 0o755);
+  const relHost = await new AcpHost({profile: 'devin', cwd: workDir, env: {PATH: 'bin'}}).initialize();
+  assert.equal(relHost.command.exe, devinBinPath, 'AcpHost.initialize must resolve relative PATH entries against its launch cwd');
+  await relHost.close();
+
+  // 5. HostRouter catalog hides uninstalled devin and defaults to configured OpenAI endpoint instead
+  const down = () => ({on() {}, async initialize() { throw new Error('not installed'); }, async close() { return {confirmed: true}; }});
+  const oai = await new OpenAICompatibleHost({name: 'local', baseUrl: 'http://127.0.0.1:11434/v1', billing: 'local', models: [{id: 'qwen3-32b', contextTokens: 16384}]}, {fetch: async () => { throw new Error('no net'); }}).initialize();
+  const router = new HostRouter({
+    env: {PATH: ''},
+    codexFactory: down,
+    claudeFactory: down,
+    factories: {
+      devin: o => new AcpHost({...o, profile: 'devin', env: {PATH: ''}}),
+      'openai:local': () => oai
+    }
+  });
+  t.after(() => router.close());
+  await router.initialize();
+  const cat = router.catalog();
+  assert.deepEqual(cat.backends.map(b => b.id), ['openai:local'], 'uninstalled devin must not appear in catalog backends');
+  assert.ok(cat.unavailable.devin, 'uninstalled devin must be reported as unavailable');
+  assert.equal(cat.models[0].backend, 'openai:local', 'configured OpenAI backend must be first model when devin is uninstalled');
 });

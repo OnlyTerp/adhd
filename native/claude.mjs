@@ -215,17 +215,32 @@ class ClaudeThread {
     if (this.proc.exitCode === null && this.proc.signalCode === null) killTree(this.proc);
   }
   exited() { return this.proc.exitCode !== null || this.proc.signalCode !== null; }
-  close() {
+  close({forceMs = this.host.closeForceMs ?? 1000, deadlineMs = this.host.closeDeadlineMs ?? 6500} = {}) {
     if (this.closePromise) return this.closePromise;
-    this.closePromise = new Promise(resolve => {
-      if (this.exited()) { this.closed = true; resolve(true); return; }
-      let force, deadline; const finish = ok => { clearTimeout(force); clearTimeout(deadline); resolve(ok); };
-      this.proc.once('close', () => finish(true));
+    if (this.exited()) { this.closed = true; this.closePromise = Promise.resolve(true); return this.closePromise; }
+    const retry = this.closeAttempted === true;
+    this.closeAttempted = true;
+    const promise = new Promise(resolve => {
+      let force, deadline, done = false;
+      const finish = ok => {
+        if (done) return;
+        done = true;
+        clearTimeout(force); clearTimeout(deadline);
+        this.proc.removeListener('close', exited);
+        if (ok) this.closed = true;
+        else if (this.closePromise === promise) this.closePromise = null;
+        resolve(ok);
+      };
+      const exited = () => finish(true);
+      this.proc.once('close', exited);
       try { this.proc.stdin.end(); } catch {}
-      force = setTimeout(() => killTree(this.proc), 1000);
-      deadline = setTimeout(() => finish(this.exited()), 6500);
+      const killNow = () => { if (this.exited()) { finish(true); return; } killTree(this.proc); };
+      if (retry) killNow();
+      else force = setTimeout(killNow, forceMs);
+      deadline = setTimeout(() => finish(this.exited()), deadlineMs);
     });
-    return this.closePromise;
+    this.closePromise = promise;
+    return promise;
   }
 }
 
@@ -233,14 +248,15 @@ function killTree(proc) {
   if (process.platform === 'win32') {
     const killer = spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], {windowsHide: true, stdio: 'ignore', timeout: 4000});
     killer.on('error', () => {});
-  } else proc.kill('SIGKILL');
+  } else { try { proc.kill('SIGKILL'); } catch {} }
 }
 
 export class ClaudeHost extends EventEmitter {
-  constructor({exe, exeArgs = [], env = process.env, cwd, models = CLAUDE_MODELS, identity = processIdentityAsync} = {}) {
+  constructor({exe, exeArgs = [], env = process.env, cwd, models = CLAUDE_MODELS, identity = processIdentityAsync, closeForceMs = 1000, closeDeadlineMs = 6500} = {}) {
     super(); this.exeArgs = exeArgs; this.cwd = cwd; this.modelList = models; this.threads = new Map(); this.closed = false;
     this.allowApiKey = env.GOAL_LOOP_CLAUDE_ALLOW_API_KEY === '1';
     this.env = childEnvironment(env, this.allowApiKey); this.exeOverride = exe; this.identity = identity;
+    this.closeForceMs = closeForceMs; this.closeDeadlineMs = closeDeadlineMs;
   }
   async initialize() {
     this.exe = this.exeOverride ?? discoverClaude();
@@ -265,16 +281,11 @@ export class ClaudeHost extends EventEmitter {
     this.threads.set(t.id, t);
     try {
       t.identity = await this.identity(t.proc.pid);
-      if (this.closed || this.closing) {
-        t.released = true;
-        this.threads.delete(t.id);
-        await t.close();
-        throw hostClosed();
-      }
+      if (this.closed || this.closing) throw hostClosed();
     } catch (e) {
       t.released = true;
-      this.threads.delete(t.id);
-      await t.close();
+      const ok = await t.close();
+      if (ok) this.threads.delete(t.id);
       throw e;
     }
     return {threadId: t.id, model: selection.modelId, modelProvider: 'anthropic', serviceTier: 'standard', reasoningEffort: selection.reasoning, environmentAccess: false,
@@ -283,7 +294,7 @@ export class ClaudeHost extends EventEmitter {
   }
   request(method, params = {}) {
     try {
-      const t = this.threads.get(params.threadId); if (!t) throw new Error('Unknown Claude thread');
+      const t = this.threads.get(params.threadId); if (!t || t.released) throw new Error('Unknown Claude thread');
       if (method === 'turn/start') {
         const text = (params.input ?? []).filter(i => i.type === 'text').map(i => i.text).join('\n');
         return Promise.resolve(t.start(text, params.outputSchema));
@@ -293,12 +304,15 @@ export class ClaudeHost extends EventEmitter {
     } catch (e) { return Promise.reject(e); }
   }
   identities() { return [...this.threads.values()].filter(t => !t.exited() && t.identity?.status === 'alive').map(t => t.identity); }
-  async release(threadId) { const t = this.threads.get(threadId); if (!t) return; t.released = true; this.threads.delete(threadId); await t.close(); }
+  async release(threadId) { const t = this.threads.get(threadId); if (!t) return; t.released = true; const ok = await t.close(); if (ok) this.threads.delete(threadId); }
   async close() {
     this.closing = true; this.closed = true;
-    const threads = [...this.threads.values()];
-    const results = await Promise.all(threads.map(t => t.close()));
-    for (const t of threads) this.threads.delete(t.id);
-    return {confirmed: results.every(Boolean)};
+    const entries = [...this.threads.entries()];
+    const results = await Promise.all(entries.map(async ([id, t]) => {
+      const ok = await t.close();
+      if (ok) this.threads.delete(id);
+      return ok;
+    }));
+    return {confirmed: results.every(Boolean) && this.threads.size === 0};
   }
 }

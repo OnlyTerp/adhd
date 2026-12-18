@@ -554,3 +554,337 @@ test('native browser viewer preserves #5 sections/verifier/search + #4 controls 
 
   for (const fn of d.listeners.pagehide || []) fn();
 });
+
+test('144befca: Live Notebook unlocks ACP/OpenAI catalogs, disambiguates colliding models, routes explicit backend to POST /api/runtime/start, and fails closed on unverified catalogs', async t => {
+  const {AcpHost} = await import('../native/acp.mjs');
+  const {OpenAICompatibleHost} = await import('../native/openai.mjs');
+  const {HostRouter} = await import('../native/router.mjs');
+  const {EventEmitter} = await import('node:events');
+
+  // Helper: mount Live Notebook browser.js + studio.js + thinker-config.mjs against real HTTP serve(runtime)
+  async function mountNotebook(catalogObj, onStartRun) {
+    const dir = mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP || tmpdir(), 'adhd-w4-nb-'));
+    const store = new Store(dir);
+    const startedConfigs = [];
+    class StartCaptureHost extends EventEmitter {
+      async initialize() { this.account = {type: 'test'}; return this; }
+      validate() {}
+      catalog() { return catalogObj; }
+      async thread(choice) {
+        return {threadId: 'th-' + Math.random(), backend: choice.backend, model: choice.modelId, modelProvider: choice.backend, serviceTier: choice.speedId, reasoningEffort: choice.reasoning};
+      }
+      async request(method, p) {
+        if (method === 'turn/interrupt') return {};
+        const turnId = 't-' + Math.random();
+        setImmediate(() => {
+          const text = p.outputSchema
+            ? JSON.stringify({markdown: '## Note', feedback: {findings: [], questions: [], nextDirections: []}})
+            : 'Done.\n<!-- loop:complete -->';
+          this.emit('notification', {method: 'item/completed', params: {threadId: p.threadId, turnId, item: {type: 'agentMessage', id: turnId + '-i', text}}});
+          this.emit('notification', {method: 'turn/completed', params: {threadId: p.threadId, turn: {id: turnId, status: 'completed'}}});
+        });
+        return {turn: {id: turnId, status: 'inProgress'}};
+      }
+      async close() { return {confirmed: true}; }
+    }
+    const runtime = new Runtime(store, {clientFactory: () => new StartCaptureHost()});
+    const origStart = runtime.start.bind(runtime);
+    runtime.start = (sid, cfg) => {
+      const res = origStart(sid, cfg);
+      startedConfigs.push(runtime.runs.get(sid)?.config);
+      onStartRun?.(runtime.runs.get(sid)?.config);
+      return res;
+    };
+    const sessionId = store.prepare({goal: 'Verify multi-backend Live Notebook start routing', requestId: 'req-nb-' + Math.random()});
+    const web = await serve(runtime);
+    t.after(async () => { await web.close(); await runtime.close(); store.close(); rmSync(dir, {recursive: true, force: true}); });
+
+    const d = createMiniDom();
+    const w = {};
+    const ctx = {
+      ...d.base,
+      parent: w,
+      window: w,
+      location: {href: web.url(sessionId), hash: '', pathname: '/', search: '?session=' + sessionId},
+      fetch: (pathUrl, options = {}) => fetch(web.origin + pathUrl, {
+        ...options,
+        headers: {...options.headers, origin: web.origin}
+      }),
+      formBanner: () => {},
+      formToast: () => {},
+      formShowPane: () => {},
+      renderResearchMarkdown: (el, md) => { el.textContent = md; },
+      marked: {parse: s => s},
+      DOMPurify: {sanitize: s => s},
+      renderMathInElement: () => {},
+      renderVisualBlocks: () => {}
+    };
+    vm.runInNewContext(rendererSource + '\n' + studioSource + '\n' + browserSource, ctx);
+    for (let i = 0; i < 25; i++) await new Promise(r => setImmediate(r));
+    const findSelect = label => {
+      const walk = node => {
+        if (node.tagName === 'SELECT' && node.getAttribute('aria-label') === label) return node;
+        for (const c of node.children) { const r = walk(c); if (r) return r; }
+        return null;
+      };
+      return walk(d.document.getElementById('thinker-config'));
+    };
+    const cleanup = () => { for (const fn of d.listeners.pagehide || []) fn(); };
+    return {d, ctx, runtime, sessionId, startedConfigs, findSelect, cleanup};
+  }
+
+  // Build real catalog directly from AcpHost + two OpenAICompatibleHosts via HostRouter (proving end-to-end catalog emission!)
+  const devinHost = await new AcpHost({commands: {devin: {command: process.execPath, args: []}}}).initialize();
+  const localOai = await new OpenAICompatibleHost({
+    name: 'local', baseUrl: 'http://127.0.0.1:11434/v1', billing: 'local',
+    models: [{id: 'qwen3-32b', label: 'Qwen3 Local', contextTokens: 32768}]
+  }, {fetch: async () => { throw new Error('no net'); }}).initialize();
+  const routerOai = await new OpenAICompatibleHost({
+    name: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', billing: 'free',
+    models: [
+      {id: 'qwen3-32b', label: 'Qwen3 OR', contextTokens: 32768, efforts: ['low', 'high']},
+      {id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5 OR', contextTokens: 65536, efforts: ['high']},
+    ]
+  }, {fetch: async () => { throw new Error('no net'); }}).initialize();
+  const fakeClaudeCat = Object.assign(new EventEmitter(), {
+    async initialize() { this.account = {type: 'claude'}; return this; },
+    catalog() {
+      return {
+        verified: true, source: 'Claude CLI', capabilities: {},
+        models: [{id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5 Native', efforts: ['max'], maximumReasoning: {value: 'max'}, speeds: [{id: 'standard', label: 'Standard'}]}]
+      };
+    },
+    async close() { return {confirmed: true}; }
+  });
+  const realRouter = new HostRouter({
+    codexFactory: () => ({on() {}, async initialize() { throw new Error('no codex'); }, async close() { return {confirmed: true}; }}),
+    claudeFactory: () => fakeClaudeCat,
+    factories: {devin: () => devinHost, 'openai:local': () => localOai, 'openai:openrouter': () => routerOai}
+  });
+  await realRouter.initialize({backends: ['devin']});
+  const acpOnlyCatalog = realRouter.catalog();
+  await realRouter.close();
+
+  // 1. ACP-only catalog enables #start and routes thinker + default tracker to devin
+  const nb1 = await mountNotebook(acpOnlyCatalog);
+  try {
+    assert.equal(nb1.d.document.getElementById('start').disabled, false, 'ACP-only catalog must enable Start research');
+    nb1.d.document.getElementById('native-rounds').value = '1';
+    nb1.d.document.getElementById('native-minutes').value = '1';
+    await nb1.d.document.getElementById('start').onclick();
+    for (let i = 0; i < 20 && !nb1.startedConfigs.length; i++) await new Promise(r => setImmediate(r));
+    assert.equal(nb1.startedConfigs.length, 1);
+    assert.equal(nb1.startedConfigs[0].thinkers[0].backend, 'devin');
+    assert.equal(nb1.startedConfigs[0].thinkers[0].modelId, 'swe-2');
+    assert.equal(nb1.startedConfigs[0].thinkers[0].reasoning, 'default');
+    assert.equal(nb1.startedConfigs[0].tracker.backend, 'devin', 'default tracker must stay on devin, not codex');
+  } finally { nb1.cleanup(); }
+
+  // 2. Mixed colliding catalog: select openai:local/qwen3-32b and openai:openrouter/claude-sonnet-4-5 -> exact backend routing!
+  const mixedRouter = new HostRouter({
+    codexFactory: () => ({on() {}, async initialize() { throw new Error('no codex'); }, async close() { return {confirmed: true}; }}),
+    claudeFactory: () => fakeClaudeCat,
+    factories: {devin: () => devinHost, 'openai:local': () => localOai, 'openai:openrouter': () => routerOai}
+  });
+  await mixedRouter.initialize({backends: ['claude', 'devin', 'openai:local', 'openai:openrouter']});
+  const mixedCatalog = mixedRouter.catalog();
+  await mixedRouter.close();
+
+  const nb2 = await mountNotebook(mixedCatalog);
+  try {
+    assert.equal(nb2.d.document.getElementById('start').disabled, false);
+    const modelSel = nb2.findSelect('Thinker 1 model');
+    assert.ok(modelSel, 'Thinker 1 model select rendered');
+    const optValues = modelSel.options.map(o => o.value);
+    assert.ok(optValues.includes('openai:local::qwen3-32b'));
+    assert.ok(optValues.includes('openai:openrouter::qwen3-32b'));
+    assert.ok(optValues.includes('claude::claude-sonnet-4-5'));
+    assert.ok(optValues.includes('openai:openrouter::claude-sonnet-4-5'));
+    assert.ok(optValues.includes('devin::swe-2'));
+    assert.match(modelSel.options.find(o => o.value === 'openai:local::qwen3-32b').textContent, /\(openai:local\)/);
+    assert.match(modelSel.options.find(o => o.value === 'openai:openrouter::claude-sonnet-4-5').textContent, /\(openai:openrouter\)/);
+
+    // Select colliding openai:local::qwen3-32b -> must route to openai:local (NOT codex!)
+    modelSel.value = 'openai:local::qwen3-32b';
+    modelSel.onchange();
+    nb2.d.document.getElementById('native-rounds').value = '1';
+    nb2.d.document.getElementById('native-minutes').value = '1';
+    await nb2.d.document.getElementById('start').onclick();
+    for (let i = 0; i < 20 && !nb2.startedConfigs.length; i++) await new Promise(r => setImmediate(r));
+    assert.equal(nb2.startedConfigs[0].thinkers[0].backend, 'openai:local');
+    assert.equal(nb2.startedConfigs[0].thinkers[0].modelId, 'qwen3-32b');
+    assert.equal(nb2.startedConfigs[0].tracker.backend, 'openai:local');
+    // Verify modelText() in status view displays backend-specific label for colliding model ID
+    nb2.ctx.goalLoopNative.render({
+      structuredContent: {
+        id: nb2.sessionId, goal: 'G', revision: 1, contentVersion: 'skip', inputRevision: 1, eventCount: 1, events: [], state: 'running', export: {fresh: true},
+        run: {
+          state: 'running', hostConnected: true, sourceCount: 0, recordedCount: 0, toolCalls: 0,
+          config: {
+            thinkers: [{backend: 'openai:openrouter', modelId: 'claude-sonnet-4-5', speedId: 'standard', reasoning: 'high'}],
+            tracker: {backend: 'openai:local', modelId: 'qwen3-32b', speedId: 'standard', reasoning: 'default'}
+          },
+          receipts: [
+            {role: 'thinker', thinker: 1, backend: 'openai:openrouter', model: 'claude-sonnet-4-5', reasoningEffort: 'high', serviceTier: 'standard'},
+            {role: 'tracker', backend: 'openai:local', model: 'qwen3-32b', reasoningEffort: 'default', serviceTier: 'standard'}
+          ],
+          thinkers: [{thinker: 1, round: 1, status: 'thinking'}]
+        }
+      }
+    });
+    assert.match(nb2.d.document.getElementById('thinker-model').textContent, /Claude Sonnet 4\.5 OR/);
+    assert.match(nb2.d.document.getElementById('tracker-model').textContent, /Qwen3 Local/);
+  } finally { nb2.cleanup(); }
+
+  // 3. Selecting openai:openrouter::claude-sonnet-4-5 routes to openai:openrouter (NOT claude!)
+  const nb3 = await mountNotebook(mixedCatalog);
+  try {
+    const modelSel = nb3.findSelect('Thinker 1 model');
+    modelSel.value = 'openai:openrouter::claude-sonnet-4-5';
+    modelSel.onchange();
+    nb3.d.document.getElementById('native-rounds').value = '1';
+    nb3.d.document.getElementById('native-minutes').value = '1';
+    await nb3.d.document.getElementById('start').onclick();
+    for (let i = 0; i < 20 && !nb3.startedConfigs.length; i++) await new Promise(r => setImmediate(r));
+    assert.equal(nb3.startedConfigs[0].thinkers[0].backend, 'openai:openrouter');
+    assert.equal(nb3.startedConfigs[0].thinkers[0].modelId, 'claude-sonnet-4-5');
+    assert.equal(nb3.startedConfigs[0].thinkers[0].reasoning, 'high');
+    assert.equal(nb3.startedConfigs[0].tracker.backend, 'openai:openrouter', 'default tracker must stay on openai:openrouter, not claude');
+  } finally { nb3.cleanup(); }
+
+  // 4. Negative control: unverified catalog keeps #start disabled
+  const nbBad = await mountNotebook({...mixedCatalog, verified: false});
+  try {
+    assert.equal(nbBad.d.document.getElementById('start').disabled, true, 'unverified catalog must keep Start research disabled');
+  } finally { nbBad.cleanup(); }
+});
+
+test('144befca (Devin Review): OpenAI high-only effort synthesizes cleanly through real HostRouter validation and per-token backends require maxTokens in Live Notebook', async t => {
+  const http = await import('node:http');
+  const {OpenAICompatibleHost} = await import('../native/openai.mjs');
+  const {HostRouter} = await import('../native/router.mjs');
+
+  // Real local SSE mock OpenAI server so real OpenAICompatibleHost + HostRouter validation, billing, thinker, and tracker all execute end-to-end!
+  const sseReply = (res, model, text) => {
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    res.write(`data: ${JSON.stringify({id: 'c', model, choices: [{index: 0, delta: {role: 'assistant', content: text}, finish_reason: null}]})}\n\n`);
+    res.write(`data: ${JSON.stringify({id: 'c', model, choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}\n\n`);
+    res.write(`data: ${JSON.stringify({id: 'c', model, choices: [], usage: {prompt_tokens: 120, completion_tokens: 40}})}\n\n`);
+    res.end('data: [DONE]\n\n');
+  };
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', c => { raw += c; });
+    req.on('end', () => {
+      const body = JSON.parse(raw);
+      const userMsg = body.messages.at(-1)?.content || '';
+      const isStructured = Boolean(body.response_format || userMsg.includes('Reply with only one JSON object'));
+      const text = isStructured
+        ? JSON.stringify({markdown: '## High-effort synthesis\n\nRecorded cleanly.', feedback: {findings: [], questions: [], nextDirections: []}})
+        : 'High-effort thinker result.\n<!-- loop:complete -->';
+      sseReply(res, body.model, text);
+    });
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => { server.closeAllConnections(); server.close(r); }));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+
+  async function mountRealOpenAINotebook(endpointSpec) {
+    const dir = mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP || tmpdir(), 'adhd-w4-oai-real-'));
+    const store = new Store(dir);
+    const down = () => ({on() {}, async initialize() { throw new Error('not installed'); }, async close() { return {confirmed: true}; }});
+    const runtime = new Runtime(store, {
+      clientFactory: o => new HostRouter({
+        ...o,
+        codexFactory: down,
+        claudeFactory: down,
+        factories: {
+          devin: down,
+          ['openai:' + endpointSpec.name]: () => new OpenAICompatibleHost(endpointSpec, {env: {TEST_OAI_KEY: 'sk-test-123'}})
+        }
+      })
+    });
+    const sessionId = store.prepare({goal: 'Verify real OpenAI synthesis and per-token budget gating', requestId: 'req-real-oai-' + Math.random()});
+    const web = await serve(runtime);
+    t.after(async () => { await web.close(); await runtime.close(); store.close(); rmSync(dir, {recursive: true, force: true}); });
+
+    const d = createMiniDom();
+    const w = {};
+    const ctx = {
+      ...d.base, parent: w, window: w,
+      location: {href: web.url(sessionId), hash: '', pathname: '/', search: '?session=' + sessionId},
+      fetch: (pathUrl, options = {}) => fetch(web.origin + pathUrl, {...options, headers: {...options.headers, origin: web.origin}}),
+      formBanner: () => {}, formToast: () => {}, formShowPane: () => {},
+      renderResearchMarkdown: (el, md) => { el.textContent = md; },
+      marked: {parse: s => s}, DOMPurify: {sanitize: s => s}, renderMathInElement: () => {}, renderVisualBlocks: () => {}
+    };
+    vm.runInNewContext(rendererSource + '\n' + studioSource + '\n' + browserSource, ctx);
+    for (let i = 0; i < 30; i++) await new Promise(r => setImmediate(r));
+    const cleanup = () => { for (const fn of d.listeners.pagehide || []) fn(); };
+    return {d, runtime, store, sessionId, cleanup};
+  }
+
+  // 1. Model with efforts: ['high'] (NO 'default'!) -> BOTH thinker AND fallback tracker validate and synthesize!
+  const nbHigh = await mountRealOpenAINotebook({
+    name: 'localhigh', baseUrl, billing: 'local',
+    models: [{id: 'reasoner-high', label: 'Reasoner High', contextTokens: 16384, efforts: ['high']}]
+  });
+  try {
+    assert.equal(nbHigh.d.document.getElementById('start').disabled, false, 'local high-only model enables Start research');
+    // Negative control (Devin Review): badInput on optional number input (e.g. '1e') must disable Start rather than submitting without a budget
+    const optBudget = nbHigh.d.document.getElementById('native-max-tokens');
+    optBudget.value = '';
+    optBudget.validity = {badInput: true};
+    optBudget.oninput();
+    assert.equal(nbHigh.d.document.getElementById('start').disabled, true, 'badInput token budget must disable Start research even when budget is optional');
+    assert.match(nbHigh.d.document.getElementById('native-tokens-note').textContent, /at least 10,000/);
+    optBudget.validity = {badInput: false};
+    optBudget.oninput();
+    assert.equal(nbHigh.d.document.getElementById('start').disabled, false);
+
+    nbHigh.d.document.getElementById('native-rounds').value = '1';
+    nbHigh.d.document.getElementById('native-minutes').value = '1';
+    await nbHigh.d.document.getElementById('start').onclick();
+    for (let i = 0; i < 40 && !nbHigh.runtime.runs.get(nbHigh.sessionId); i++) await new Promise(r => setImmediate(r));
+    await nbHigh.runtime.runs.get(nbHigh.sessionId).task;
+    const st = nbHigh.runtime.status(nbHigh.sessionId);
+    assert.equal(st.run.config.thinkers[0].reasoning, 'high');
+    assert.equal(st.run.config.tracker.reasoning, 'high', 'fallback tracker must preserve high effort instead of unsupported default');
+    assert.equal(st.run.recorder.status, 'current', 'real OpenAI tracker must validate and record published rounds');
+    assert.equal(st.run.recordedCount, 1);
+    assert.match(nbHigh.store.document(nbHigh.sessionId), /High-effort synthesis/);
+  } finally { nbHigh.cleanup(); }
+
+  // 2. Metered per-token endpoint -> fails closed without maxTokens (and with <10000), enables and succeeds once maxTokens >= 10000 is set!
+  const nbMetered = await mountRealOpenAINotebook({
+    name: 'metered', baseUrl, billing: 'per-token', apiKeyEnv: 'TEST_OAI_KEY',
+    models: [{id: 'metered-high', label: 'Metered High', contextTokens: 16384, efforts: ['low', 'high']}]
+  });
+  try {
+    const startBtn = nbMetered.d.document.getElementById('start');
+    const budgetInput = nbMetered.d.document.getElementById('native-max-tokens');
+    const budgetNote = nbMetered.d.document.getElementById('native-tokens-note');
+    assert.equal(startBtn.disabled, true, 'per-token backend without maxTokens must keep Start research disabled');
+    assert.equal(budgetNote.hidden, false);
+    assert.match(budgetNote.textContent, /per token|token budget/i);
+
+    // Invalid budget (<10000) stays disabled
+    budgetInput.value = '500';
+    budgetInput.oninput();
+    assert.equal(startBtn.disabled, true, 'token budget below 10000 must keep Start research disabled');
+
+    // Valid budget (>=10000) enables Start research and completes run cleanly under real per-token runtime enforcement!
+    budgetInput.value = '50000';
+    budgetInput.oninput();
+    assert.equal(startBtn.disabled, false, 'valid maxTokens >= 10000 must enable Start research for per-token backend');
+    nbMetered.d.document.getElementById('native-rounds').value = '1';
+    nbMetered.d.document.getElementById('native-minutes').value = '1';
+    await startBtn.onclick();
+    for (let i = 0; i < 40 && !nbMetered.runtime.runs.get(nbMetered.sessionId); i++) await new Promise(r => setImmediate(r));
+    await nbMetered.runtime.runs.get(nbMetered.sessionId).task;
+    const st = nbMetered.runtime.status(nbMetered.sessionId);
+    assert.equal(st.run.config.maxTokens, 50000);
+    assert.equal(st.run.error, null, 'per-token run with maxTokens submitted by Live Notebook must succeed without admission error');
+    assert.equal(st.run.recorder.status, 'current');
+  } finally { nbMetered.cleanup(); }
+});

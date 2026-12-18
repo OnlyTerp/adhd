@@ -50,7 +50,7 @@ function trackerChoice(t,thinkers){
   const backends=thinkers.map(backendOf);
   if(backends.includes('codex'))return {backend:'codex',modelId:'gpt-6.1-terra',speedId:'priority',reasoning:'max'};
   if(backends.includes('claude'))return {backend:'claude',modelId:'claude-sonnet-5-5',speedId:'standard',reasoning:'medium'};
-  return selection({...thinkers[0],reasoning:undefined},'tracker');
+  return selection(thinkers[0],'tracker');
 }
 export function configuration(input={}){
   if(input===null||typeof input!=='object'||Array.isArray(input))throw new Error('configuration must be an object');
@@ -71,23 +71,27 @@ export function configuration(input={}){
 }
 // {usedPercent, exhausted} from a Codex account/rateLimits/read result, or null.
 export function planUsage(limits){
-  if(!limits)return null;const all=[...Object.values(limits.rateLimitsByLimitId??{}),...(limits.rateLimitsByLimitId?[]:[limits.rateLimits])].filter(Boolean);
+  if(!limits)return null;
+  const byId=Object.values(limits.rateLimitsByLimitId??{}).filter(Boolean);
+  const all=byId.length?byId:[limits.rateLimits].filter(Boolean);
   const used=Math.max(0,...all.flatMap(l=>[l.primary?.usedPercent??0,l.secondary?.usedPercent??0]));
-  return {usedPercent:used,exhausted:used>=100||limits.ordinaryUsageAllowed===false||all.some(l=>l.rateLimitReachedType)};
+  return {usedPercent:used,exhausted:used>=100||limits.ordinaryUsageAllowed===false||Boolean(limits.rateLimitReachedType)||all.some(l=>Boolean(l.rateLimitReachedType))};
 }
 export class Runtime {
-  constructor(store,{clientFactory=options=>new HostRouter(options),now=Date.now}={}){this.store=store;this.runs=new Map();this.clientFactory=clientFactory;this.now=now;store.recover();}
+  constructor(store,{clientFactory=options=>new HostRouter(options),now=Date.now}={}){this.store=store;this.runs=new Map();this.clientFactory=clientFactory;this.now=now;this.closing=false;this.closed=false;this.closePromise=null;this.catalogClients=new Set();store.recover();}
+  ensureOpen(){if(this.closing||this.closed)throw Object.assign(new Error('Runtime is closed'),{code:'RUNTIME_CLOSED'});}
   // The Codex plan meter is a free read; a spent plan is shown so callers pick another backend.
-  async catalog(){const c=this.clientFactory({cwd:this.store.directory});try{await c.initialize();const cat=c.catalog(),usage=planUsage(await c.rateLimits?.().catch(()=>null));
-    if(usage)for(const b of cat.backends??[])if(b.id==='codex')b.usage=usage;return cat;}finally{await c.close();}}
+  async catalog(){this.ensureOpen();const c=this.clientFactory({cwd:this.store.directory});this.catalogClients.add(c);try{await c.initialize();this.ensureOpen();const cat=c.catalog(),usage=planUsage(await c.rateLimits?.().catch(()=>null));this.ensureOpen();
+    if(usage)for(const b of cat.backends??[])if(b.id==='codex')b.usage=usage;return cat;}finally{this.catalogClients.delete(c);await c.close?.();}}
   ownedRun(id){const r=this.runs.get(id),saved=r?this.store.run(id):null;return r&&saved?.owner_token===this.store.instance&&saved.epoch===r.epoch?r:undefined;}
-  start(id,input){const config=configuration(input);if(!this.store.reserve(id,config))return this.status(id);const run=new ResearchRun(this,id,config);this.runs.set(id,run);run.task=run.boot().catch(e=>run.fail(e));return this.status(id);}
+  start(id,input){this.ensureOpen();const config=configuration(input);if(!this.store.reserve(id,config))return this.status(id);const run=new ResearchRun(this,id,config);this.runs.set(id,run);run.task=run.boot().catch(e=>run.fail(e));return this.status(id);}
   status(id,options){const s=this.store.snapshot(id,options),r=this.runs.get(id);if(r&&s.run?.controllerInstance===this.store.instance&&s.run.epoch===r.epoch){const d=r.detail();if(!options?.includeDrafts)delete d.drafts;d.receiptCount=d.receipts.length;d.receipts=d.receipts.slice(-8);s.run={...s.run,...d,state:r.state};}return s;}
-  evidence(id,input,options={}){const receipt=this.store.submitEvidence(id,input,options);const r=this.ownedRun(id);if(r){r.wake();r.scheduleExport();}else this.store.export(id);
+  evidence(id,input,options={}){this.ensureOpen();const receipt=this.store.submitEvidence(id,input,options);const r=this.ownedRun(id);if(r){r.wake();r.scheduleExport();}else this.store.export(id);
     if(r&&!receipt.replayed&&!r.finished&&!r.stopIntent&&['paused','pausing'].includes(r.state)&&r.reason==='objective_answered'){void r.control('resume').catch(()=>{});r.store.audit(id,'controller','resumed_for_evidence',{evidenceId:receipt.evidenceId});return {...receipt,notice:'The run was paused because the thinkers had answered the objective; it has resumed so they can check this evidence.'};}
     if(r&&!r.finished&&!r.stopIntent&&['paused','pausing'].includes(r.state))return {...receipt,notice:'The run is paused; the thinkers will read this evidence when it is resumed.'};
     return r&&!r.finished&&!r.stopIntent&&r.actors?.some(a=>a.role==='thinker'&&!a.done)?receipt:{...receipt,notice:'No thinker is running, so no round will read this evidence. It is kept in the record; start a new run to use it.'};}
   async control(id,action,options={}){
+    this.ensureOpen();
     let r=this.ownedRun(id);
     if(options.trackerContextBytes!==undefined&&action!=='recover_recording')throw new Error('A recorder budget change requires explicit recording recovery');
     if(action==='repair_export')return this.store.export(id);
@@ -100,7 +104,17 @@ export class Runtime {
     if(options.trackerContextBytes!==undefined){r.config=configuration({...r.config,trackerContextBytes:options.trackerContextBytes});r.recorder.contextBudgetBytes=r.config.trackerContextBytes;this.store.audit(id,'controller','recorder_budget',{bytes:r.config.trackerContextBytes});}
     await r.control(action);return this.status(id);
   }
-  async close(){await Promise.allSettled([...this.runs.values()].filter(r=>this.ownedRun(r.id)===r).map(async r=>{await r.control('stop');r.flushExport();}));}
+  close(){
+    if(this.closePromise)return this.closePromise;
+    this.closing=true;
+    this.closePromise=(async()=>{
+      const stopRuns=Promise.allSettled([...this.runs.values()].filter(r=>this.ownedRun(r.id)===r).map(async r=>{await r.control('stop');r.flushExport();}));
+      const closeCatalogs=Promise.allSettled([...this.catalogClients].map(c=>Promise.resolve(c.close?.()).catch(()=>{})));
+      await Promise.allSettled([stopRuns,closeCatalogs]);
+      this.closed=true;
+    })();
+    return this.closePromise;
+  }
 }
 class ResearchRun {
   constructor(runtime,id,config,previous){
@@ -225,11 +239,14 @@ class ResearchRun {
     if(limits){
       const prevGuard=this.usageGuard;
       this.usageGuard='boot';
-      for(const l of Object.values(limits.rateLimitsByLimitId??{}))this.usageWindow(l);
-      if(!limits.rateLimitsByLimitId)this.usageWindow(limits.rateLimits);
+      const byId=Object.values(limits.rateLimitsByLimitId??{}).filter(Boolean);
+      for(const l of byId)this.usageWindow(l);
+      if(!byId.length&&limits.rateLimits)this.usageWindow(limits.rateLimits);
       this.usageGuard=prevGuard;
       const used=this.metrics.usagePercent??0;
-      if(!this.config.allowCredits&&(used>=100||limits.ordinaryUsageAllowed===false))throw new Error('Codex usage limit reached ('+used+'%). ADHD does not spend purchased credits unless allowCredits is true. Choose a thinker and tracker on another backend from goal_loop_catalog.');
+      const plan=planUsage(limits);
+      const mergedExhausted=Object.values(this.limits??{}).some(l=>Boolean(l?.rateLimitReachedType));
+      if(!this.config.allowCredits&&(plan?.exhausted||used>=100||limits.ordinaryUsageAllowed===false||mergedExhausted))throw new Error('Codex usage limit reached ('+used+'%). ADHD does not spend purchased credits unless allowCredits is true. Choose a thinker and tracker on another backend from goal_loop_catalog.');
       if(!forRecovery&&this.config.continuous&&used>=this.config.maxUsagePercent)throw new Error('Codex usage is at '+used+'%, at or above maxUsagePercent '+this.config.maxUsagePercent+'. Raise it to start a continuous run.');
     }
   }
@@ -553,6 +570,20 @@ class ResearchRun {
       finally{this.verifyTask=null;if(!this.finished&&!this.stopIntent&&!this.closing)this.persist();this.wake();}
     })();return this.verifyTask;
   }
+  async maybeResumeForContradiction(revisionSequence,items){
+    if(!this.config.continuous)return false;
+    if(!['paused','pausing'].includes(this.state)||this.reason!=='objective_answered')return false;
+    if(this.finished||this.stopIntent||this.closing||this.usageGuard)return false;
+    if(!Array.isArray(items)||!items.some(v=>v.verdict==='contradicted'))return false;
+    const thinkers=this.actors.filter(a=>a.role==='thinker');
+    const affected=thinkers.filter(a=>!a.done&&this.contradictionArrived(a));
+    if(!affected.length)return false;
+    for(const a of affected){a.claims=0;a.staleShort=0;}
+    this.metrics.completeClaims=thinkers.length?Math.min(...thinkers.map(x=>x.claims??0)):0;
+    await this.control('resume');
+    this.store.audit(this.id,'host','resumed_for_contradiction',{revisionSequence,thinkers:affected.map(a=>a.index),claimIds:items.filter(v=>v.verdict==='contradicted').map(v=>v.claimId)});
+    return true;
+  }
   async verifyLoop(){
     const rev=this.store.latest(this.id);if(!rev)return;
     const findings=rev.feedback?.findings??[];
@@ -579,7 +610,7 @@ class ResearchRun {
         toVerify.push({finding:f,claimHash:h});
       }
     }
-    if(immediate.length&&!this.finished&&!this.stopIntent&&!this.closing){this.store.saveVerifications(this.id,rev.sequence,immediate);this.scheduleExport();this.wake();}
+    if(immediate.length&&!this.finished&&!this.stopIntent&&!this.closing){this.store.saveVerifications(this.id,rev.sequence,immediate);await this.maybeResumeForContradiction(rev.sequence,immediate);this.scheduleExport();this.wake();}
     if(!toVerify.length){
       const count=this.store.verifications(this.id,rev.sequence).length;
       this.verifier={status:count>=findings.length?'current':'partial',error:null,verifiedCount:count,totalCount:findings.length,revisionSequence:rev.sequence};
@@ -681,7 +712,7 @@ class ResearchRun {
         saved.push({claimId:f.id,verdict:v.verdict,rationale,citedSources:f.sourceIds,citedEvidence:f.evidenceIds,claimHash:h});
       }
       if(missing.length)this.store.audit(this.id,'verifier','missing_claims',{revisionSequence:rev.sequence,claimIds:missing});
-      if(saved.length)this.store.saveVerifications(this.id,rev.sequence,saved);
+      if(saved.length){this.store.saveVerifications(this.id,rev.sequence,saved);await this.maybeResumeForContradiction(rev.sequence,saved);}
       const totalVerified=this.store.verifications(this.id,rev.sequence).length;
       this.verifier={status:lastError?'error':(totalVerified>=findings.length?'current':'partial'),error:lastError,verifiedCount:totalVerified,totalCount:findings.length,revisionSequence:rev.sequence};
       this.persist();this.scheduleExport();this.wake();

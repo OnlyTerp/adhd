@@ -16,7 +16,7 @@ const stateText=st=>stateNames[st]||String(st||'').replaceAll('_',' ').replace(/
 const verdictLabel=v=>({supported:'Supported',unsupported:'Unsupported',contradicted:'Contradicted',unverified:'Unverified'})[v]||'Unverified';
 const whenText=iso=>{const d=new Date(iso);return isNaN(d)?String(iso||''):d.toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});};
 const nf=n=>Number(n||0).toLocaleString();
-const modelText=id=>(catalogModels.find(m=>m.id===id)?.label)||String(id||'').replace(/^gpt-/i,'GPT-').replace(/-([a-z])/g,(m,c)=>' '+c.toUpperCase());
+const modelText=(id,backend)=>((backend?catalogModels.find(m=>m.id===id&&m.backend===backend):null)||catalogModels.find(m=>m.id===id))?.label||String(id||'').replace(/^gpt-/i,'GPT-').replace(/-([a-z])/g,(m,c)=>' '+c.toUpperCase());
 const tierText=t=>({priority:'Fast',default:'Standard',standard:'Standard',flex:'Flex'})[t]||t;
 const shortEvidenceId=uid=>String(uid||'').replace(/^evidence-/,'').slice(0,8);
 const inferBackend=item=>{if(item?.backend)return item.backend;const id=item?.modelId||item?.model||'';if(typeof id==='string'&&/^claude-/i.test(id))return 'claude';return 'codex';};
@@ -65,9 +65,30 @@ function fact(list,label,value){if(value===undefined||value===null||value==='')r
 let elapsedTimer=null,eventsKey='';
 function tickElapsed(){const r=snapshot?.run;if(!r?.startedAt)return;$('elapsed').textContent=clockText(((r.finishedAt?Date.parse(r.finishedAt):Date.now())-Date.parse(r.startedAt))/1000);}
 async function nativeRequest(route,body){const r=await fetch('/api/runtime/'+route,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(15000)});const data=await r.json();if(!r.ok)throw new Error(data.error||'Native host request failed');return data;}
+function selectedUsesPerToken(){
+  const c=thinkerConfiguration.get();
+  if(!c.ok)return false;
+  return c.thinkers.some(t=>catalogBackends.find(b=>b.id===t.backend)?.capabilities?.billing==='per-token');
+}
+function parseMaxTokens(){
+  const el=$('native-max-tokens');
+  if(el?.validity?.badInput)return NaN;
+  const raw=String(el?.value??'').trim();
+  if(!raw)return null;
+  const n=Number(raw);
+  return Number.isSafeInteger(n)&&n>=10000?n:NaN;
+}
 function nativeUpdateStart(){
   const r=snapshot?.run,active=r&&!nativeTerminal.has(r.state);thinkerConfiguration.setLocked(Boolean(r));
-  $('start').disabled=Boolean(r)||!thinkerConfiguration.get().ok;$('start').textContent=r?'Research '+r.state:'Start research ↗';
+  const needsBudget=selectedUsesPerToken(),tokenBudget=parseMaxTokens();
+  const budgetInvalid=Number.isNaN(tokenBudget)||(needsBudget&&!(tokenBudget>=10000));
+  const budgetInput=$('native-max-tokens');if(budgetInput){budgetInput.disabled=Boolean(r);budgetInput.placeholder=needsBudget?'Required (min 10000)':'Optional';}
+  const budgetNote=$('native-tokens-note');
+  if(budgetNote){
+    const msg=Number.isNaN(tokenBudget)?'Token budget must be an integer of at least 10,000.':(needsBudget&&!(tokenBudget>=10000)?'Selected backend bills per token. Set a token budget (at least 10,000) under Research limits before starting.':'');
+    budgetNote.textContent=msg;budgetNote.hidden=!msg;
+  }
+  $('start').disabled=Boolean(r)||!thinkerConfiguration.get().ok||budgetInvalid;$('start').textContent=r?'Research '+r.state:'Start research ↗';
   $('pause').disabled=!active||!['running','paused','pausing'].includes(r.state);$('pause').textContent=['paused','pausing'].includes(r?.state)?'Resume':'Pause after round';
   $('stop').disabled=!active;$('stop').textContent='Stop now';
   $('start').hidden=Boolean(r);const pill=$('run-pill');if(pill){const state=r?.state||snapshot?.state;pill.hidden=!state;if(state){pill.dataset.tone=toneOf(state);$('run-pill-text').textContent=stateText(state);}}
@@ -359,7 +380,7 @@ function nativeRender(result){
       const dot=document.createElement('i');st.append(dot,document.createTextNode(ts?tStat(ts):(live?'Waiting to start':stateText(r.state))));
       head.append(name,st);
       const backend=tr?.backend||tc.backend||(tr?.model||tc.modelId?inferBackend(tr||tc):'');
-      const model=tr?.model||tc.modelId?modelText(tr?.model||tc.modelId):'';
+      const model=tr?.model||tc.modelId?modelText(tr?.model||tc.modelId,backend):'';
       const effort=tr?.reasoningEffort||tc.reasoning||'';
       const rawTier=tr?.serviceTier||tc.speedId||'';
       const tier=rawTier&&rawTier!=='inherited'?tierText(rawTier):'';
@@ -375,7 +396,7 @@ function nativeRender(result){
   }
   if(tk||cfg?.tracker){
     const tkBackend=tk?.backend||cfg?.tracker?.backend||(tk?.model||cfg?.tracker?.modelId?inferBackend(tk||cfg?.tracker):'');
-    const tkModel=tk?.model||cfg?.tracker?.modelId?modelText(tk?.model||cfg?.tracker?.modelId):'';
+    const tkModel=tk?.model||cfg?.tracker?.modelId?modelText(tk?.model||cfg?.tracker?.modelId,tkBackend):'';
     const tkEffort=tk?.reasoningEffort||cfg?.tracker?.reasoning||'';
     const tkRawTier=tk?.serviceTier||cfg?.tracker?.speedId||'';
     const tkTier=tkRawTier&&tkRawTier!=='inherited'?tierText(tkRawTier):'';
@@ -644,11 +665,11 @@ function syncDiffPickers(){
 renderRevisionDiff();
 historyButton.onclick=async()=>{historyButton.disabled=true;try{const p=await nativeRequest('revisions',{sessionId,after:historyCursor,limit:4});for(const r of p.items){loadedRevisions.push(r);r.number=loadedRevisions.length;const d=details('revision-'+r.sequence,'Revision '+r.number+' · '+whenText(r.created_at)),body=document.createElement('div');renderResearchMarkdown(body,r.markdown);d.append(body);d.dataset.filterKind='revision';d.dataset.filterText=('revision '+r.number+' '+whenText(r.created_at)+' '+r.markdown).toLowerCase();historyList.append(d);}historyCursor=p.nextCursor;syncDiffPickers();applyListFilter(historyList,historyFilter);historyButton.textContent=p.hasMore?'Load more revisions':'Check for new revisions';}catch(e){showBanner('history',"Revisions couldn't be loaded. "+e.message,'Try again',()=>{clearBanner();historyButton.click();});}finally{historyButton.disabled=false;}};
 const recover=document.createElement('button');recover.id='native-recover';recover.textContent='Recover recording';$('stop').after(recover);recover.onclick=async()=>{try{nativeRender({structuredContent:await nativeRequest('control',{sessionId,action:'recover_recording'})});globalThis.formToast?.('Recording recovered');}catch(e){showBanner('control',"Recovery didn't finish. "+e.message);}};
-$('start').onclick=async()=>{const c=thinkerConfiguration.get();if(!c.ok||!sessionId)return;try{$('start').disabled=true;nativeRender({structuredContent:await nativeRequest('start',{sessionId,configuration:{thinkers:c.thinkers,maxRounds:Number($('native-rounds').value),maxMinutes:Number($('native-minutes').value)}})});}catch(e){showBanner('control',"Research couldn't start. "+e.message);nativeUpdateStart();}};
+$('start').onclick=async()=>{const c=thinkerConfiguration.get();const tokenBudget=parseMaxTokens();if(!c.ok||!sessionId||Number.isNaN(tokenBudget)||(selectedUsesPerToken()&&!(tokenBudget>=10000)))return;try{$('start').disabled=true;nativeRender({structuredContent:await nativeRequest('start',{sessionId,configuration:{thinkers:c.thinkers,maxRounds:Number($('native-rounds').value),maxMinutes:Number($('native-minutes').value),...(tokenBudget>=10000?{maxTokens:tokenBudget}:{})}})});}catch(e){showBanner('control',"Research couldn't start. "+e.message);nativeUpdateStart();}};
 $('pause').onclick=async()=>{try{nativeRender({structuredContent:await nativeRequest('control',{sessionId,action:['paused','pausing'].includes(snapshot?.run?.state)?'resume':'pause'})});}catch(e){showBanner('control',"That didn't go through. "+e.message);}};
 $('stop').onclick=async()=>{if(globalThis.formConfirmStop&&!(await formConfirmStop()))return;try{$('stop').disabled=true;nativeRender({structuredContent:await nativeRequest('control',{sessionId,action:'stop'})});}catch(e){showBanner('control',"Research didn't stop. "+e.message);nativeUpdateStart();}};
 $('export').onclick=async()=>{try{const pack=await nativeRequest('export',{sessionId});const doc=await nativeRequest('document',{sessionId});const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([doc.markdown],{type:'text/markdown'}));a.download='research.md';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);globalThis.formToast?.('Saved research.md · full package kept locally');}catch(e){globalThis.formToast?.("Export failed. "+e.message,'bad');}};
-const limits=details('native-limits','Research limits');limits.className='thinker-settings';const limitBody=document.createElement('div');limitBody.className='thinker-settings-body';limitBody.innerHTML='<label>Rounds per thinker <input id="native-rounds" type="number" min="1" max="10000" value="12"></label><label>Minutes <input id="native-minutes" type="number" min="1" max="1440" value="30"></label>';limits.append(limitBody);$('thinker-config').after(limits);
+const limits=details('native-limits','Research limits');limits.className='thinker-settings';const limitBody=document.createElement('div');limitBody.className='thinker-settings-body';limitBody.innerHTML='<label>Rounds per thinker <input id="native-rounds" type="number" min="1" max="10000" value="12"></label><label>Minutes <input id="native-minutes" type="number" min="1" max="1440" value="30"></label><label>Token budget <input id="native-max-tokens" type="number" min="10000" step="10000" placeholder="Optional"></label><p id="native-tokens-note" class="quiet" hidden></p>';limits.append(limitBody);$('thinker-config').after(limits);$('native-max-tokens').oninput=()=>nativeUpdateStart();
 const settingsLoading=document.createElement('div');settingsLoading.className='settings-loading';settingsLoading.textContent='Loading models…';$('thinker-config').before(settingsLoading);$('thinker-config').hidden=true;limits.hidden=true;
 function loadCatalog(){settingsLoading.hidden=false;settingsLoading.textContent='Loading models…';return fetch('/api/runtime/catalog').then(async r=>{const c=await r.json();if(!r.ok)throw new Error(c.error);catalogModels=Array.isArray(c.models)?c.models:[];catalogBackends=Array.isArray(c.backends)?c.backends:[];configureThinkers(c);settingsLoading.hidden=true;$('thinker-config').hidden=false;limits.hidden=false;if(bannerKind==='catalog')clearBanner();if(snapshot)nativeRender({structuredContent:snapshot});}).catch(e=>{settingsLoading.textContent='Models unavailable';if(!snapshot?.run)showBanner('catalog',"Models couldn't be loaded, so research can't start yet.",'Try again',()=>{clearBanner();loadCatalog();});});}
 loadCatalog();

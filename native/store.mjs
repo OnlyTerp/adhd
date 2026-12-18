@@ -1,11 +1,12 @@
 import {homedir} from 'node:os';
 import {join as joinPath} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {mkdirSync,writeFileSync,renameSync,readFileSync,existsSync,statSync,rmSync} from 'node:fs';
+import {mkdirSync,readFileSync,existsSync,rmSync} from 'node:fs';
 import path from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {processIdentity,sameProcess} from './identity.mjs';
+import {readBoundedRegularFile,writeFileAtomic} from './fs-io.mjs';
 
 const ownProcess=processIdentity(process.pid);
 export const terminalStates=['completed','stopped','failed','interrupted','limited','blocked','recording_failed','restored'];
@@ -112,11 +113,14 @@ function parseAttachments(attachments,{allowFilePath=true}={}){
     if(typeof att.dataBase64==='string'){
       buf=decodeImageBase64(att.dataBase64,{allowDataUrl:true});
     }else if(typeof att.filePath==='string'&&path.isAbsolute(att.filePath)){
-      let stats;
-      try{stats=statSync(att.filePath);}catch(e){throw new Error('Image attachment filePath could not be read ('+(e.code??e.message)+')');}
-      if(!stats.isFile())throw new Error('Image attachment filePath must be a regular file');
-      if(stats.size<1||stats.size>MAX_IMAGE_BYTES)throw new Error('Image attachment must be 1 byte to 5 MiB');
-      buf=readFileSync(att.filePath);
+      buf=readBoundedRegularFile(att.filePath,{
+        name:'Image attachment filePath',
+        minBytes:1,
+        maxBytes:MAX_IMAGE_BYTES,
+        notRegularMessage:'Image attachment filePath must be a regular file',
+        sizeMessage:'Image attachment must be 1 byte to 5 MiB',
+        readErrorMessage:e=>'Image attachment filePath could not be read ('+(e?.code??e?.message??'error')+')',
+      });
     }else throw new Error(allowFilePath?'Image attachment needs dataBase64 or absolute filePath':'Image attachment needs dataBase64');
     if(!validateImageBuffer(buf,mimeType))throw new Error('Image attachment bytes do not match declared type '+mimeType);
     return {filename,mimeType,ext,bytes:buf.length,sha256:digestBuffer(buf),buffer:buf};
@@ -435,9 +439,7 @@ export class Store {
           for(const a of parsedAssets){
             const assetId='asset-'+randomUUID().replaceAll('-','');
             const filePath=confinedPath(assetDir,assetId+'.'+a.ext);
-            const tmpPath=filePath+'.tmp';
-            writtenFiles.push(tmpPath);
-            writeFileSync(tmpPath,a.buffer);renameSync(tmpPath,filePath);
+            writeFileAtomic(filePath,a.buffer);
             writtenFiles.push(filePath);
             this.db.prepare('INSERT INTO evidence_assets(id,session_id,evidence_uid,filename,mime_type,ext,bytes,sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(assetId,id,uid,a.filename,a.mimeType,a.ext,a.bytes,a.sha256,now);
             savedAssets.push({id:assetId,session_id:id,evidence_uid:uid,filename:a.filename,mime_type:a.mimeType,ext:a.ext,bytes:a.bytes,sha256:a.sha256,created_at:now,url:'/api/runtime/asset/'+encodeURIComponent(id)+'/'+encodeURIComponent(assetId+'.'+a.ext)});
@@ -563,15 +565,32 @@ export class Store {
     return rows.map(r=>({...r,citedSources:JSON.parse(r.cited_sources),citedEvidence:JSON.parse(r.cited_evidence)}));
   }
   effectiveVerifications(id){
+    const latest=this.latest(id);
+    if(!latest)return [];
+    const all=this.verifications(id);
+    if(!all.length)return [];
+    const latestFindings=Array.isArray(latest.feedback?.findings)?latest.feedback.findings:[];
+    const activeIds=new Set(latestFindings.map(f=>f.id));
+    const latestHasVerdicts=all.some(v=>v.revision_sequence===latest.sequence);
+    if(latestFindings.length>0&&!latestHasVerdicts){
+      let latestVerifiedSeq=0;
+      for(const v of all)if(v.revision_sequence>latestVerifiedSeq)latestVerifiedSeq=v.revision_sequence;
+      if(latestVerifiedSeq>0){
+        const revRow=this.db.prepare('SELECT feedback FROM revisions WHERE session_id=? AND sequence=?').get(id,latestVerifiedSeq);
+        const revFindings=revRow?JSON.parse(revRow.feedback||'{}').findings:[];
+        if(Array.isArray(revFindings))for(const f of revFindings)activeIds.add(f.id);
+      }
+    }
+    if(!activeIds.size)return [];
     const latestByClaim=new Map();
-    for(const v of this.verifications(id)){
+    for(const v of all){
       const prev=latestByClaim.get(v.claim_id);
       if(!prev||v.revision_sequence>prev.revision_sequence||(v.revision_sequence===prev.revision_sequence&&v.sequence>=prev.sequence)){
         const sameOutcome=Boolean(prev&&prev.claim_hash===v.claim_hash&&prev.verdict===v.verdict&&prev.rationale===v.rationale);
         latestByClaim.set(v.claim_id,{...v,eventSequence:sameOutcome?prev.eventSequence:v.sequence});
       }
     }
-    return [...latestByClaim.values()].sort((a,b)=>a.eventSequence-b.eventSequence);
+    return [...latestByClaim.values()].filter(v=>activeIds.has(v.claim_id)).sort((a,b)=>a.eventSequence-b.eventSequence);
   }
   latestVerifications(id){
     const rev=this.latest(id);
@@ -636,7 +655,7 @@ export class Store {
     const latestVer=latestRev?(verByRev.get(latestRev.sequence)??[]):[];
     return {revision:revisions.length,sections,wordCount,roundCount:sources.length,feedback:latestRev?.feedback??null,verifications:latestVer,inputRevision:latestRev?.input_revision??0,throughSource:latestRev?.through_source??0,evidence};
   }
-  export(id){const dir=path.join(this.directory,id),file=path.join(dir,'research.md'),head=this.head(id),verSeq=this.db.prepare('SELECT coalesce(max(sequence),0) seq FROM verifications WHERE session_id=?').get(id).seq;let error=null;try{mkdirSync(dir,{recursive:true});writeFileSync(file+'.tmp',this.document(id));renameSync(file+'.tmp',file);}catch(e){error=e.message;}this.db.prepare('INSERT INTO exports(session_id,source_head,revision_head,input_revision,verification_head,path,error,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET source_head=excluded.source_head,revision_head=excluded.revision_head,input_revision=excluded.input_revision,verification_head=excluded.verification_head,path=excluded.path,error=excluded.error,updated_at=excluded.updated_at').run(id,this.counts(id).head,head.sequence,this.packet(id).revision,verSeq,file,error,iso());return {path:file,error};}
+  export(id){const dir=path.join(this.directory,id),file=path.join(dir,'research.md'),head=this.head(id),verSeq=this.db.prepare('SELECT coalesce(max(sequence),0) seq FROM verifications WHERE session_id=?').get(id).seq;let error=null;try{mkdirSync(dir,{recursive:true});writeFileAtomic(file,this.document(id));}catch(e){error=e.message;}this.db.prepare('INSERT INTO exports(session_id,source_head,revision_head,input_revision,verification_head,path,error,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET source_head=excluded.source_head,revision_head=excluded.revision_head,input_revision=excluded.input_revision,verification_head=excluded.verification_head,path=excluded.path,error=excluded.error,updated_at=excluded.updated_at').run(id,this.counts(id).head,head.sequence,this.packet(id).revision,verSeq,file,error,iso());return {path:file,error};}
   sourcePage(id,after=0,limit=5){this.workspace(id);const rows=this.sources(id,after,pageSize(limit)+1);return {items:rows.slice(0,pageSize(limit)),hasMore:rows.length>pageSize(limit),nextCursor:rows.slice(0,pageSize(limit)).at(-1)?.sequence??after};}
   revisionPage(id,after=0,limit=5){this.workspace(id);const rows=this.db.prepare('SELECT * FROM revisions WHERE session_id=? AND sequence>? ORDER BY sequence LIMIT ?').all(id,after,pageSize(limit)+1).map(r=>({...r,feedback:JSON.parse(r.feedback)}));return {items:rows.slice(0,pageSize(limit)),hasMore:rows.length>pageSize(limit),nextCursor:rows.slice(0,pageSize(limit)).at(-1)?.sequence??after};}
   content(id){this.workspace(id);const r=this.latest(id);return {revision:this.head(id).revision,markdown:this.document(id),feedback:r?.feedback??null,verifications:this.latestVerifications(id),inputRevision:r?.input_revision??0,throughSource:r?.through_source??0,evidence:this.evidence(id)};}
@@ -682,7 +701,7 @@ export class Store {
       return {...a,dataBase64:bytes.toString('base64')};
     });
     const payload={schemaVersion:1,workspace:snap.workspace,run:snap.run,sources:snap.sources,revisions:snap.revisions,evidence:snap.evidence,packets:snap.packets,verifications:snap.verifications,assets:rawAssets,audit:snap.audit,markdown:snap.markdown};
-    const manifest=Object.fromEntries(Object.entries(payload).map(([k,v])=>[k,digest(v)])),bundle={format:'goal-loop-research-package-v1',manifest,payload},dir=path.join(this.directory,id);Store.verifyPackage(bundle);mkdirSync(dir,{recursive:true});const file=path.join(dir,'research.goal-loop.json');writeFileSync(file+'.tmp',JSON.stringify(bundle,null,2));renameSync(file+'.tmp',file);return {path:file,hash:digest(bundle),sourceCount:payload.sources.length,revisionCount:payload.revisions.length,verificationCount:payload.verifications.length,assetCount:payload.assets.length};
+    const manifest=Object.fromEntries(Object.entries(payload).map(([k,v])=>[k,digest(v)])),bundle={format:'goal-loop-research-package-v1',manifest,payload},dir=path.join(this.directory,id);Store.verifyPackage(bundle);mkdirSync(dir,{recursive:true});const file=path.join(dir,'research.goal-loop.json');writeFileAtomic(file,JSON.stringify(bundle,null,2));return {path:file,hash:digest(bundle),sourceCount:payload.sources.length,revisionCount:payload.revisions.length,verificationCount:payload.verifications.length,assetCount:payload.assets.length};
   }
   static verifyPackage(bundle){
     if(bundle?.format!=='goal-loop-research-package-v1'||!bundle.payload||bundle.payload.schemaVersion!==1)throw new Error('Unsupported research package');
@@ -753,10 +772,8 @@ export class Store {
           createdSessionDir=sessionDir;
           for(const a of p.assets){
             const fp=confinedPath(assetDir,a.id+'.'+a.ext);
-            const tmp=fp+'.tmp';
             const buf=decodeImageBase64(a.dataBase64,{allowDataUrl:false});
-            writtenFiles.push(tmp);
-            writeFileSync(tmp,buf);renameSync(tmp,fp);
+            writeFileAtomic(fp,buf);
             writtenFiles.push(fp);
             this.db.prepare('INSERT INTO evidence_assets(id,session_id,evidence_uid,filename,mime_type,ext,bytes,sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(a.id,id,a.evidence_uid,a.filename,a.mime_type,a.ext,a.bytes,a.sha256,a.created_at);
           }

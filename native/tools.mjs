@@ -1,38 +1,9 @@
 import path from 'node:path';
-import {closeSync,constants as fsConstants,fstatSync,openSync,readSync,statSync} from 'node:fs';
+import {readBoundedRegularFile} from './fs-io.mjs';
 import {configuration as validateConfiguration} from './runtime.mjs';
 // goal/context may come from files so a large seed fits one tool call. Files are read here, before the
 // store sees the request, so a retry with the same requestId and unchanged files is still idempotent.
 const SEED_LIMITS={goal:20000,context:500000};
-function readBoundedRegularFile(file,name,limit){
-  let stats;try{stats=statSync(file);}catch(e){throw new Error(name+' could not be read ('+(e.code??e.message)+').');}
-  if(!stats.isFile())throw new Error(name+' must be a regular file.');
-  const maxRead=limit+3;
-  if(stats.size>maxRead)throw new Error(name+' is '+stats.size+' bytes; the limit is '+limit+'.');
-  let fd;
-  try{
-    const flags=fsConstants.O_RDONLY|(process.platform!=='win32'&&fsConstants.O_NONBLOCK?fsConstants.O_NONBLOCK:0);
-    fd=openSync(file,flags);
-    const fstats=fstatSync(fd);
-    if(!fstats.isFile())throw Object.assign(new Error(name+' must be a regular file.'),{seedError:true});
-    if(fstats.size>maxRead)throw Object.assign(new Error(name+' is '+fstats.size+' bytes; the limit is '+limit+'.'),{seedError:true});
-    const chunks=[];let total=0;
-    const buf=Buffer.allocUnsafe(Math.min(65536,maxRead+1));
-    for(;;){
-      const n=readSync(fd,buf,0,Math.min(buf.length,maxRead+1-total),null);
-      if(n<=0)break;
-      total+=n;
-      if(total>maxRead)throw Object.assign(new Error(name+' is '+total+' bytes; the limit is '+limit+'.'),{seedError:true});
-      chunks.push(Buffer.from(buf.subarray(0,n)));
-    }
-    return Buffer.concat(chunks,total);
-  }catch(e){
-    if(e.seedError)throw e;
-    throw new Error(name+' could not be read ('+(e.code??e.message)+').');
-  }finally{
-    if(fd!==undefined){try{closeSync(fd);}catch{}}
-  }
-}
 export function readSeed(a,{allowFilePath=true}={}){
   if(!a||typeof a!=='object'||Array.isArray(a))throw new Error('Provide goal or goalFile.');
   const seed={requestId:a.requestId,goal:a.goal,context:a.context};
@@ -41,7 +12,7 @@ export function readSeed(a,{allowFilePath=true}={}){
     if(!allowFilePath)throw new Error(name+' is not allowed over HTTP; supply inline '+field+' instead.');
     if(a[field]!==undefined)throw new Error('Pass '+field+' or '+name+', not both.');
     if(typeof file!=='string'||!path.isAbsolute(file))throw new Error(name+' must be an absolute path.');
-    const raw=readBoundedRegularFile(file,name,SEED_LIMITS[field]);
+    const raw=readBoundedRegularFile(file,{name,maxBytes:SEED_LIMITS[field],readAllowance:3});
     let text;try{text=new TextDecoder('utf-8',{fatal:true}).decode(raw);}catch{throw new Error(name+' is not valid UTF-8 text.');}
     if(text.charCodeAt(0)===0xFEFF)text=text.slice(1);
     if(Buffer.byteLength(text)>SEED_LIMITS[field])throw new Error(name+' is '+Buffer.byteLength(text)+' bytes; the limit is '+SEED_LIMITS[field]+'.');
