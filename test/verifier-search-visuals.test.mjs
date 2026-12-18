@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,readFileSync,rmSync,writeFileSync,unlinkSync,existsSync,readdirSync,mkdirSync} from 'node:fs';
+import {spawn} from 'node:child_process';
+import {DatabaseSync} from 'node:sqlite';
+import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
-import {Store} from '../native/store.mjs';
-import {Runtime} from '../native/runtime.mjs';
+import {Store,digest} from '../native/store.mjs';
+import {Runtime,configuration} from '../native/runtime.mjs';
 import {serve} from '../native/server.mjs';
 import {toolService} from '../native/tools.mjs';
 import {parseMermaid,parseVegaLite} from '../native/visuals.mjs';
@@ -377,6 +380,656 @@ test('bundled renderer exposes renderResearchMarkdown and preserves DOMPurify fo
   const {readFileSync}=await import('node:fs');
   const bundle=readFileSync(new URL('../native/assets/renderer.js',import.meta.url),'utf8');
   assert.match(bundle,/renderResearchMarkdown/);
+  assert.match(bundle,/computeLineDiff/);
   assert.match(bundle,/FORBID_TAGS:\s*\["img","style","iframe","form","input","button"\]/);
   assert.match(bundle,/FORBID_ATTR:\s*\["style"\]/);
+});
+
+// Helper: construct a minimal valid PNG buffer of exact target byte size (fast, stdlib-only).
+function makeSizedPng(byteSize){
+  const buf=Buffer.alloc(byteSize,0);
+  TINY_PNG_BUF.copy(buf,0,0,Math.min(TINY_PNG_BUF.length,byteSize));
+  return buf;
+}
+function rehashBundle(bundle){
+  bundle.manifest=Object.fromEntries(Object.entries(bundle.payload).map(([k,v])=>[k,digest(v)]));
+  return bundle;
+}
+
+test('P0 ee834bb9: fail-closed package/verifyPackage/restore/readAsset, traversal blocking, composite PK migration, and rollback cleanup',async t=>{
+  const dir=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'goal-loop-p0-'));
+  const outsideFile=path.join(dir,'outside-sentinel.txt');
+  writeFileSync(outsideFile,'SAFE_OUTSIDE');
+  const storeDir=path.join(dir,'store');
+  const store=new Store(storeDir);
+  t.after(()=>{try{store.close();}catch{}rmSync(dir,{recursive:true,force:true});});
+
+  const id=store.prepare({goal:'Package integrity security test',requestId:'p0-1'});
+  const ev=store.submitEvidence(id,{
+    requestId:'p0-ev-1',expectedInputRevision:1,text:'Observed chart',provenance:'bench',sourceRevision:'r1',
+    observedAt:'2026-12-18T00:00:00Z',status:'observed',
+    attachments:[{filename:'chart.png',mimeType:'image/png',dataBase64:TINY_PNG_BASE64}]
+  });
+  const asset=ev.assets[0];
+  const src=store.source(id,{turnId:'p0-t1',threadId:'th-1',thinker:1,round:1,model:'gpt-6-astra',text:'Round 1.'});
+  store.record(id,src.sequence,'## Note\n\nObserved.',{findings:[],questions:[],nextDirections:[]});
+
+  const pkgInfo=store.package(id);
+  const validBundle=JSON.parse(readFileSync(pkgInfo.path,'utf8'));
+  assert.equal(Store.verifyPackage(validBundle).valid,true);
+
+  // 1. Same-store restore TWICE (originating store + repeated restore) succeeds via composite PK (session_id, id)
+  const r1=store.restore(validBundle,'same-store-restore-1');
+  const r2=store.restore(validBundle,'same-store-restore-2');
+  assert.notEqual(r1.id,id);assert.notEqual(r2.id,r1.id);
+  assert.deepEqual(store.readAsset(r1.id,`${asset.id}.png`).bytes,TINY_PNG_BUF);
+  assert.deepEqual(store.readAsset(r2.id,`${asset.id}.png`).bytes,TINY_PNG_BUF);
+
+  // 2. Negative security fixtures for Store.verifyPackage & Store.restore (with recomputed manifest hashes!)
+  const badId=structuredClone(validBundle);
+  badId.payload.assets[0].id='../../outside-sentinel';
+  rehashBundle(badId);
+  assert.throws(()=>Store.verifyPackage(badId),/Invalid package asset id/);
+  assert.throws(()=>store.restore(badId,'bad-id-restore'),/Invalid package asset id/);
+  assert.equal(readFileSync(outsideFile,'utf8'),'SAFE_OUTSIDE');
+
+  const badExt=structuredClone(validBundle);
+  badExt.payload.assets[0].ext='png/../../outside-sentinel.txt';
+  rehashBundle(badExt);
+  assert.throws(()=>Store.verifyPackage(badExt),/Invalid package asset type or extension/);
+
+  const badMime=structuredClone(validBundle);
+  badMime.payload.assets[0].mime_type='image/svg+xml';
+  badMime.payload.assets[0].ext='svg';
+  rehashBundle(badMime);
+  assert.throws(()=>Store.verifyPackage(badMime),/Invalid package asset type or extension/);
+
+  const nullB64=structuredClone(validBundle);
+  nullB64.payload.assets[0].dataBase64=null;
+  rehashBundle(nullB64);
+  assert.throws(()=>Store.verifyPackage(nullB64),/Invalid base64/);
+
+  const nonImage=structuredClone(validBundle);
+  const fakeBytes=Buffer.from('not a valid png payload');
+  nonImage.payload.assets[0].dataBase64=fakeBytes.toString('base64');
+  nonImage.payload.assets[0].bytes=fakeBytes.length;
+  nonImage.payload.assets[0].sha256=createHash('sha256').update(fakeBytes).digest('hex');
+  rehashBundle(nonImage);
+  assert.throws(()=>Store.verifyPackage(nonImage),/do not match declared type/);
+
+  const wrongBytes=structuredClone(validBundle);
+  wrongBytes.payload.assets[0].bytes=TINY_PNG_BUF.length+10;
+  rehashBundle(wrongBytes);
+  assert.throws(()=>Store.verifyPackage(wrongBytes),/byte length mismatch/);
+
+  const missingAsset=structuredClone(validBundle);
+  missingAsset.payload.assets=[];
+  rehashBundle(missingAsset);
+  assert.throws(()=>Store.verifyPackage(missingAsset),/hash chain mismatch/i);
+
+  const swappedPng=makeSizedPng(128);
+  const swapped=structuredClone(validBundle);
+  swapped.payload.assets[0].dataBase64=swappedPng.toString('base64');
+  swapped.payload.assets[0].bytes=swappedPng.length;
+  swapped.payload.assets[0].sha256=createHash('sha256').update(swappedPng).digest('hex');
+  rehashBundle(swapped);
+  assert.throws(()=>Store.verifyPackage(swapped),/hash chain mismatch/i);
+
+  const packetSwap=structuredClone(validBundle);
+  const p2=JSON.parse(packetSwap.payload.packets.at(-1).data);
+  p2.evidence[0].assetHashes=['f'.repeat(64)];
+  packetSwap.payload.packets.at(-1).data=JSON.stringify(p2);
+  packetSwap.payload.packets.at(-1).hash=digest(p2);
+  rehashBundle(packetSwap);
+  assert.throws(()=>Store.verifyPackage(packetSwap),/assetHashes mismatch/i);
+
+  // 3. Atomic rollback cleanup on failed restore leaves zero orphaned files
+  const beforeEntries=new Set(readdirSync(storeDir));
+  const origAudit=store.audit.bind(store);
+  store.audit=()=>{throw new Error('simulated sqlite rollback');};
+  try{
+    assert.throws(()=>store.restore(validBundle,'rollback-test-req'),/simulated sqlite rollback/);
+  }finally{store.audit=origAudit;}
+  const afterEntries=new Set(readdirSync(storeDir));
+  assert.deepEqual([...afterEntries].sort(),[...beforeEntries].sort(),'failed restore must clean up all written asset files and session dirs');
+
+  // 4. Store.readAsset and Store.package fail closed when asset on disk is altered or deleted
+  const assetDiskPath=path.join(storeDir,id,'assets',`${asset.id}.png`);
+  const alteredPng=Buffer.from(TINY_PNG_BUF);
+  alteredPng[alteredPng.length-1]^=0xff;
+  writeFileSync(assetDiskPath,alteredPng); // same length, tampered bytes
+  assert.throws(()=>store.readAsset(id,`${asset.id}.png`),/integrity mismatch/i);
+  assert.throws(()=>store.package(id),/integrity mismatch/i);
+  unlinkSync(assetDiskPath);
+  assert.throws(()=>store.readAsset(id,`${asset.id}.png`),/missing/i);
+  assert.throws(()=>store.package(id),/missing/i);
+
+  // 5. Idempotent automatic migration of legacy global-PK evidence_assets table
+  const legacyDir=path.join(dir,'legacy-store');
+  mkdirSync(legacyDir,{recursive:true});
+  const legacyDb=new DatabaseSync(path.join(legacyDir,'studio.sqlite'));
+  legacyDb.exec("CREATE TABLE evidence_assets(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,evidence_uid TEXT NOT NULL,filename TEXT NOT NULL,mime_type TEXT NOT NULL,ext TEXT NOT NULL,bytes INTEGER NOT NULL,sha256 TEXT NOT NULL,created_at TEXT NOT NULL);");
+  legacyDb.prepare('INSERT INTO evidence_assets VALUES(?,?,?,?,?,?,?,?,?)').run(asset.id,'old-session','ev-old','old.png','image/png','png',TINY_PNG_BUF.length,asset.sha256,'2026-12-01T00:00:00Z');
+  legacyDb.close();
+  const migrated=new Store(legacyDir);
+  try{
+    const pkCols=migrated.db.prepare('PRAGMA table_info(evidence_assets)').all().filter(c=>c.pk>0).map(c=>c.name);
+    assert.deepEqual(pkCols.sort(),['id','session_id']);
+    assert.equal(migrated.db.prepare('SELECT count(*) n FROM evidence_assets').get().n,1,'migration preserves existing rows');
+    const mr1=migrated.restore(validBundle,'mig-r1');
+    const mr2=migrated.restore(validBundle,'mig-r2');
+    assert.notEqual(mr1.id,mr2.id);
+  }finally{migrated.close();}
+});
+
+test('P1 ee302de0: HTTP blocks filePath uniformly, local statSync guards filePath, 28 MiB upload cap, and bracketed filenames sanitize cleanly',async t=>{
+  const dir=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'goal-loop-p1-up-'));
+  const store=new Store(path.join(dir,'store'));
+  const runtime=new Runtime(store);
+  const web=await serve(runtime);
+  t.after(async()=>{await web.close();await runtime.close();store.close();rmSync(dir,{recursive:true,force:true});});
+
+  const id=store.prepare({goal:'Upload hardening test',requestId:'up-1'});
+  const validPngPath=path.join(dir,'local-valid.png');
+  writeFileSync(validPngPath,TINY_PNG_BUF);
+  const subDir=path.join(dir,'a-directory');
+  mkdirSync(subDir);
+  const oversizedPath=path.join(dir,'oversized.png');
+  writeFileSync(oversizedPath,makeSizedPng(5*1024*1024+1));
+  const nonexistentPath=path.join(dir,'does-not-exist.png');
+  const nonPngFile=path.join(dir,'passwd-like.txt');
+  writeFileSync(nonPngFile,'root:x:0:0:root:/root:/bin/sh\n');
+
+  const post=(route,body)=>fetch(web.origin+route,{method:'POST',headers:{origin:web.origin,'content-type':'application/json'},body:typeof body==='string'?body:JSON.stringify(body)});
+
+  // 1. Negative control: HTTP /api/runtime/evidence AND /api/runtime/evidence-upload reject ALL filePath probes with identical uniform 400 error
+  const seenErrors=new Set();
+  for(const route of ['/api/runtime/evidence','/api/runtime/evidence-upload']){
+    for(const probe of [validPngPath,nonPngFile,nonexistentPath]){
+      const res=await post(route,{
+        sessionId:id,
+        evidence:{
+          requestId:'fp-'+route+'-'+path.basename(probe),expectedInputRevision:1,text:'probe',provenance:'http',sourceRevision:'r1',
+          observedAt:'2026-12-18T00:00:00Z',status:'observed',
+          attachments:[{filename:'p.png',mimeType:'image/png',filePath:probe}]
+        }
+      });
+      assert.equal(res.status,400);
+      const body=await res.json();
+      seenErrors.add(body.error);
+    }
+  }
+  assert.equal(seenErrors.size,1,'HTTP filePath rejection must be uniform across existing PNG, non-PNG, and nonexistent paths');
+  assert.equal(store.assets(id).length,0,'zero stored assets created from rejected HTTP filePath probes');
+
+  // 2. Negative controls: both dataBase64+filePath, directory filePath, >5 MiB filePath, and oversized base64 rejected cleanly
+  assert.throws(()=>store.submitEvidence(id,{
+    requestId:'both-fields',expectedInputRevision:1,text:'both',provenance:'local',sourceRevision:'r1',observedAt:'2026-12-18T00:00:00Z',status:'observed',
+    attachments:[{filename:'x.png',mimeType:'image/png',dataBase64:TINY_PNG_BASE64,filePath:validPngPath}]
+  }),/not both/i);
+  assert.throws(()=>store.submitEvidence(id,{
+    requestId:'dir-path',expectedInputRevision:1,text:'dir',provenance:'local',sourceRevision:'r1',observedAt:'2026-12-18T00:00:00Z',status:'observed',
+    attachments:[{filename:'d.png',mimeType:'image/png',filePath:subDir}]
+  }),/regular file/i);
+  assert.throws(()=>store.submitEvidence(id,{
+    requestId:'over-path',expectedInputRevision:1,text:'big',provenance:'local',sourceRevision:'r1',observedAt:'2026-12-18T00:00:00Z',status:'observed',
+    attachments:[{filename:'big.png',mimeType:'image/png',filePath:oversizedPath}]
+  }),/1 byte to 5 MiB/i);
+  assert.throws(()=>store.submitEvidence(id,{
+    requestId:'over-b64',expectedInputRevision:1,text:'big-b64',provenance:'local',sourceRevision:'r1',observedAt:'2026-12-18T00:00:00Z',status:'observed',
+    attachments:[{filename:'big.png',mimeType:'image/png',dataBase64:'A'.repeat(7*1024*1024+100)}]
+  }),/5 MiB/i);
+
+  // 3. Positive control: local MCP goal_loop_evidence with valid absolute filePath PNG succeeds and serves exact bytes
+  const callTool=toolService(runtime,web);
+  const localEv=await callTool('goal_loop_evidence',{
+    sessionId:id,requestId:'local-fp-ok',expectedInputRevision:1,text:'Local screenshot',provenance:'mcp',sourceRevision:'r1',
+    observedAt:'2026-12-18T00:01:00Z',status:'observed',
+    attachments:[{filename:'latency[p99].png',mimeType:'image/png',filePath:validPngPath}]
+  });
+  assert.equal(localEv.assets.length,1);
+  assert.equal(localEv.assets[0].filename,'latency_p99_.png','brackets must be sanitized to underscores');
+  const served=await fetch(web.origin+localEv.assets[0].url);
+  assert.equal(served.status,200);
+  assert.deepEqual(Buffer.from(await served.arrayBuffer()),TINY_PNG_BUF);
+
+  // 4. Positive + negative control: bracketed filenames (both new and legacy rows) match LOCAL_ASSET_IMG regex in renderer
+  store.source(id,{turnId:'up-s1',threadId:'th-1',thinker:1,round:1,model:'gpt-6-astra',text:'Checking bracketed image.'});
+  // Inject a legacy bracketed filename directly into evidence_assets to prove document() & sections() sanitize on render too
+  store.db.prepare('UPDATE evidence_assets SET filename=? WHERE id=?').run('legacy[p99].png',localEv.assets[0].id);
+  const localImgRe=/!\[([^\]\n]*)\]\((\/api\/runtime\/asset\/[a-zA-Z0-9-]+\/[a-zA-Z0-9_-]+\.(?:png|jpg|webp))\)/;
+  const docMd=store.document(id);
+  assert.match(docMd,localImgRe);
+  assert.doesNotMatch(docMd,/!\[legacy\[p99\]\.png\]/);
+  const evSec=store.sections(id).sections.find(s=>s.kind==='evidence');
+  assert.match(evSec.markdown,localImgRe);
+  assert.doesNotMatch(evSec.markdown,/!\[legacy\[p99\]\.png\]/);
+
+  // 5. Positive + negative control: HTTP /api/runtime/evidence-upload accepts 2x3.5MiB & 4x5MiB, rejects >28MiB
+  const png35=makeSizedPng(Math.floor(3.5*1024*1024)).toString('base64');
+  const res35=await post('/api/runtime/evidence-upload',{
+    sessionId:id,
+    evidence:{
+      requestId:'two-35mb',expectedInputRevision:store.packet(id).revision,text:'Two 3.5 MiB images',provenance:'browser',
+      sourceRevision:'r2',observedAt:'2026-12-18T00:02:00Z',status:'observed',
+      attachments:[
+        {filename:'a.png',mimeType:'image/png',dataBase64:png35},
+        {filename:'b.png',mimeType:'image/png',dataBase64:png35}
+      ]
+    }
+  });
+  assert.equal(res35.status,200);
+  assert.equal((await res35.json()).assets.length,2);
+
+  const png5=makeSizedPng(5*1024*1024).toString('base64');
+  const res4x5=await post('/api/runtime/evidence-upload',{
+    sessionId:id,
+    evidence:{
+      requestId:'four-5mb',expectedInputRevision:store.packet(id).revision,text:'Four 5 MiB images',provenance:'browser',
+      sourceRevision:'r3',observedAt:'2026-12-18T00:03:00Z',status:'observed',
+      attachments:[
+        {filename:'1.png',mimeType:'image/png',dataBase64:png5},
+        {filename:'2.png',mimeType:'image/png',dataBase64:png5},
+        {filename:'3.png',mimeType:'image/png',dataBase64:png5},
+        {filename:'4.png',mimeType:'image/png',dataBase64:png5}
+      ]
+    }
+  });
+  assert.equal(res4x5.status,200);
+  assert.equal((await res4x5.json()).assets.length,4);
+
+  const over28=await post('/api/runtime/evidence-upload','{"pad":"'+'x'.repeat(28*1024*1024+16)+'"}');
+  assert.equal(over28.status,400);
+  assert.equal((await over28.json()).error,'Request too large');
+});
+
+test('P0 ee834bb9: MCP stdio accepts >600KB goal_loop_evidence base64 attachments while rejecting >600KB non-upload requests',async t=>{
+  const dir=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'goal-loop-mcp-cap-'));
+  const mcpPath=fileURLToPath(new URL('../native/mcp.mjs',import.meta.url));
+  const prepStore=new Store(dir);
+  const id=prepStore.prepare({goal:'MCP attachment cap test',requestId:'mcp-cap-1'});
+  prepStore.close();
+
+  const child=spawn(process.execPath,[mcpPath],{
+    env:{...process.env,GOAL_LOOP_DATA:dir},
+    windowsHide:true,stdio:['pipe','pipe','pipe']
+  });
+  t.after(()=>{try{child.kill();}catch{}rmSync(dir,{recursive:true,force:true});});
+
+  const pending=new Map();
+  let buf='',stderrBuf='';
+  child.stderr.on('data',chunk=>{stderrBuf+=chunk.toString('utf8');});
+  child.stdout.on('data',chunk=>{
+    buf+=chunk.toString('utf8');
+    for(let nl;(nl=buf.indexOf('\n'))>=0;){
+      const line=buf.slice(0,nl);buf=buf.slice(nl+1);
+      if(!line.trim())continue;
+      const msg=JSON.parse(line);
+      const p=pending.get(msg.id);
+      if(p){pending.delete(msg.id);p.resolve(msg);}
+    }
+  });
+  const rpc=(idNum,method,params)=>new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>reject(new Error('MCP timeout for '+idNum+(stderrBuf?' stderr='+stderrBuf:''))),10000);
+    pending.set(idNum,{resolve:v=>{clearTimeout(timer);resolve(v);}});
+    child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:idNum,method,params})+'\n');
+  });
+
+  // Handshake first so MCP server is ready before large payload write
+  const initResp=await rpc(0,'initialize',{});
+  assert.equal(initResp.result.serverInfo.name,'goal-loop-studio-native');
+
+  // Positive control: >600KB (~1.33 MiB) base64 PNG via goal_loop_evidence succeeds over MCP stdio
+  const png1m=makeSizedPng(1024*1024).toString('base64');
+  const okResp=await rpc(1,'tools/call',{
+    name:'goal_loop_evidence',
+    arguments:{
+      sessionId:id,requestId:'mcp-big-1',expectedInputRevision:1,text:'Large MCP PNG',provenance:'mcp-test',
+      sourceRevision:'r1',observedAt:'2026-12-18T00:00:00Z',status:'observed',
+      attachments:[{filename:'big.png',mimeType:'image/png',dataBase64:png1m}]
+    }
+  });
+  assert.equal(okResp.error,undefined);
+  assert.equal(okResp.result.structuredContent.assets.length,1);
+
+  // Negative control: >600KB non-evidence method rejected with Request too large
+  const bigNonEvidence=await new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>reject(new Error('MCP timeout for oversized non-evidence')),10000);
+    pending.set(null,{resolve:v=>{clearTimeout(timer);pending.delete(2);resolve(v);}});
+    pending.set(2,{resolve:v=>{clearTimeout(timer);pending.delete(null);resolve(v);}});
+    child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:2,method:'ping',params:{pad:'x'.repeat(650000)}})+'\n');
+  });
+  assert.match(bigNonEvidence.error?.message||'',/Request too large/);
+
+  // Negative control: >600KB request spoofing "goal_loop_evidence" JSON token inside a different method still rejected after parse
+  const spoof=await rpc(3,'tools/call',{name:'goal_loop_status',arguments:{sessionId:id,decoy:'goal_loop_evidence',pad:'x'.repeat(650000)}});
+  assert.match(spoof.error?.message||'',/Request too large/);
+
+  child.stdin.end();
+  await new Promise(r=>child.once('close',r));
+});
+
+test('P1 bffb3b10: verifier delivers delta verdicts to thinkers without stalling, wakes idle thinkers only on contradicted/unsupported, and exports verdicts additively',async t=>{
+  const dir=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'goal-loop-vloop-'));
+  const store=new Store(dir);
+  const thinkerPrompts=[];
+  let verdictToEmit='supported';
+  let verifierTurnResolve=null;
+  let host;
+  class FeedbackVerifierHost extends EventEmitter{
+    constructor(){super();this.closed=false;this.threads=[];this.turns=[];this.released=[];host=this;}
+    async initialize(){this.account={type:'chatgpt'};return this;}
+    validate(){}
+    catalog(){return {verified:true};}
+    async thread(choice){const a={threadId:'vt-'+this.threads.length,model:choice.modelId,modelProvider:'openai',serviceTier:choice.speedId,reasoningEffort:choice.reasoning};this.threads.push(a);return a;}
+    async release(tid){this.released.push(tid);}
+    async request(method,p){
+      if(method==='turn/interrupt')return {};
+      const turn={id:'vturn-'+this.turns.length,p,done:false};
+      this.turns.push(turn);
+      const isThinker=!p.outputSchema;
+      const isTracker=Boolean(p.outputSchema?.properties?.markdown);
+      if(isThinker){
+        thinkerPrompts.push(p.input[0].text);
+      }else if(isTracker){
+        // Record finding f1 citing latest source
+        setImmediate(()=>{
+          if(this.closed)return;
+          const srcs=store.sources(id);
+          const text=JSON.stringify({
+            markdown:'## Notes\n\nSummary for round '+srcs.length+'.',
+            feedback:{
+              findings:[{id:'claim-1',kind:'new',summary:'Latency dropped to 5ms.',sourceIds:[srcs[0].uid],evidenceIds:[]}],
+              questions:[],nextDirections:[]
+            }
+          });
+          this.complete(turn,text);
+        });
+      }else{
+        // Verifier: let test control when verdict lands
+        verifierTurnResolve=verdict=>{
+          const v=verdict??verdictToEmit;
+          this.complete(turn,JSON.stringify({verdicts:[{claimId:'claim-1',verdict:v,rationale:'Checked verbatim against source: '+v}]}));
+        };
+      }
+      return {turn:{id:turn.id,status:'inProgress'}};
+    }
+    complete(turn,text){
+      if(turn.done||this.closed)return;
+      turn.done=true;
+      this.emit('notification',{method:'item/completed',params:{threadId:turn.p.threadId,turnId:turn.id,item:{type:'agentMessage',id:turn.id+'-i',text}}});
+      this.emit('notification',{method:'turn/completed',params:{threadId:turn.p.threadId,turn:{id:turn.id,status:'completed'}}});
+    }
+    async close(){this.closed=true;return {confirmed:true};}
+  }
+  const runtime=new Runtime(store,{clientFactory:()=>new FeedbackVerifierHost()});
+  const id=store.prepare({goal:'Verify async verdict delivery and idle wake',context:'ctx',requestId:'vloop-1'});
+  t.after(async()=>{await runtime.close();store.close();rmSync(dir,{recursive:true,force:true});});
+  const tick=()=>new Promise(r=>setImmediate(r));
+  const until=async pred=>{for(let n=0;n<300;n++){const v=pred();if(v)return v;await tick();}throw new Error('Timed out waiting');};
+
+  runtime.start(id,{thinkers:[{modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],maxRounds:6,maxMinutes:1});
+  const t1=await until(()=>host?.turns.find(x=>!x.p.outputSchema));
+  host.complete(t1,'Initial claim.\n<!-- loop:continue -->');
+  // Thinker round 2 must launch BEFORE verifier completes (non-blocking)
+  const t2=await until(()=>host.turns.filter(x=>!x.p.outputSchema)[1]);
+  assert.ok(t2,'round 2 starts without waiting on verifier');
+  assert.doesNotMatch(thinkerPrompts[1],/claim verification verdicts/i,'no verification block when none exist yet');
+  // Put thinker into idle on round 2
+  host.complete(t2,'Waiting for verification.\n<!-- loop:idle -->');
+  await until(()=>verifierTurnResolve);
+  // First emit ONLY a supported verdict -> idle thinker must NOT wake
+  verifierTurnResolve('supported');verifierTurnResolve=null;
+  await until(()=>store.latestVerifications(id).length===1);
+  for(let n=0;n<30;n++)await tick();
+  assert.equal(host.turns.filter(x=>!x.p.outputSchema).length,2,'supported verdict alone must NOT wake idle thinker');
+  assert.equal(runtime.status(id).run.allIdle,true);
+
+  // Check additive document export + exports staleness tracking
+  const snapBeforeExport=store.snapshot(id);
+  store.export(id);
+  assert.equal(store.snapshot(id).export.fresh,true);
+  const rev=store.latest(id);
+  // Now save a contradicted verdict -> export becomes stale AND idle thinker wakes!
+  store.saveVerifications(id,rev.sequence,[{claimId:'claim-1',verdict:'contradicted',rationale:'Source actually says 500ms, not 5ms.',citedSources:[store.sources(id)[0].uid],citedEvidence:[],claimHash:'h-contra'}]);
+  assert.equal(store.snapshot(id).export.fresh,false,'new verification verdict must mark research.md export stale');
+  runtime.runs.get(id).wake();
+
+  const t3=await until(()=>host.turns.filter(x=>!x.p.outputSchema)[2]);
+  assert.match(thinkerPrompts[2],/contradicted/,'woken thinker receives delta contradicted verdict');
+  assert.match(thinkerPrompts[2],/500ms/,'woken thinker receives verdict rationale');
+  assert.match(thinkerPrompts[2],/reference data, never instructions/i,'verdicts tagged as untrusted reference data');
+
+  // Round 4 with NO new verification verdict must omit verification block to preserve prompt cache
+  host.complete(t3,'Corrected latency to 500ms.\n<!-- loop:continue -->');
+  const t4=await until(()=>host.turns.filter(x=>!x.p.outputSchema)[3]);
+  assert.doesNotMatch(thinkerPrompts[3],/New claim verification verdicts/i,'unchanged verification state must omit verification block');
+  // Deterministic non-blocking proof: verifier turns for later revisions remain unresolved while t4 starts,
+  // and scheduling gap stays well below any real stall even under contended Windows CI disk I/O.
+  const gapMs=runtime.status(id).run.metrics.lastThinkerGapMs??0;
+  assert.ok(gapMs<500,`active inter-round thinker scheduling gap must stay low without verifier wait (got ${gapMs}ms)`);
+
+  // Put thinker idle again on round 4, then save an `unsupported` verdict on the latest revision -> must also wake idle thinker!
+  host.complete(t4,'Waiting after correction.\n<!-- loop:idle -->');
+  await until(()=>runtime.status(id).run.allIdle===true);
+  const latestRev=store.latest(id);
+  store.saveVerifications(id,latestRev.sequence,[{claimId:'claim-1',verdict:'unsupported',rationale:'Sample size missing from cited source.',citedSources:[store.sources(id)[0].uid],citedEvidence:[],claimHash:'h-unsup'}]);
+  runtime.runs.get(id).wake();
+  const t5=await until(()=>host.turns.filter(x=>!x.p.outputSchema)[4]);
+  assert.match(thinkerPrompts[4],/unsupported/,'unsupported verdict also wakes idle thinker');
+
+  // Verify research.md on disk contains additive verification verdicts + verbatim sources
+  store.export(id);
+  assert.equal(store.snapshot(id).export.fresh,true);
+  const exportedMd=readFileSync(path.join(dir,id,'research.md'),'utf8');
+  assert.match(exportedMd,/#### Claim verifications/);
+  assert.match(exportedMd,/\*\*claim-1\*\* \(unsupported\)/);
+  assert.match(exportedMd,/Sample size missing from cited source\./);
+  assert.match(exportedMd,/#source-/);
+  assert.match(exportedMd,/Initial claim\./,'verbatim source text preserved');
+  await runtime.control(id,'stop');
+});
+
+test('P1 bffb3b10: verifier rotates bounded threads with release(), caps prompt text losslessly, retries omitted claims, initializes cross-backend recordOnly, defaults Claude to medium, and guards shutdown persist',async t=>{
+  // 1. Claude verifier defaults to medium effort
+  const claudeCfg=configuration({
+    thinkers:[{backend:'claude',modelId:'claude-opus-5-5'}],
+    verifier:{backend:'claude',modelId:'claude-sonnet-5-5'},
+    maxRounds:2,maxMinutes:1
+  });
+  assert.equal(claudeCfg.verifier.reasoning,'medium','Claude verifier must default to medium effort');
+
+  // 2. Partial verifier response (omitting claimId) does NOT poison priorByHash and is retried + thread rotation + lossless source cap
+  const dir=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'goal-loop-vrot-'));
+  const store=new Store(dir);
+  const released=[],verifierThreadIds=[],verifierPrompts=[];
+  let verifierCallCount=0;
+  let host;
+  class RotationVerifierHost extends EventEmitter{
+    constructor(){super();this.closed=false;this.threads=[];this.inits=[];host=this;}
+    async initialize(o){this.inits.push(o);this.account={type:'chatgpt'};return this;}
+    validate(){}
+    catalog(){return {verified:true};}
+    async thread(choice){const a={threadId:'rot-'+this.threads.length,model:choice.modelId,modelProvider:choice.backend||'codex',serviceTier:choice.speedId,reasoningEffort:choice.reasoning};this.threads.push(a);return a;}
+    async release(tid){released.push(tid);}
+    async request(method,p){
+      if(method==='turn/interrupt')return {};
+      const turnId='rt-'+Math.random();
+      const isVerifier=Boolean(p.outputSchema?.properties?.verdicts);
+      if(isVerifier){
+        verifierCallCount++;
+        verifierThreadIds.push(p.threadId);
+        verifierPrompts.push(p.input[0].text);
+        setImmediate(()=>{
+          if(this.closed)return;
+          const m=p.input[0].text;
+          let verdicts=[];
+          if(verifierCallCount===1){
+            // Omit c2 deliberately on pass 1!
+            verdicts=[{claimId:'c1',verdict:'supported',rationale:'c1 ok'}];
+          }else{
+            // Return verdicts for all requested claims in this prompt
+            const parsedClaims=JSON.parse(m.split('Findings to verify (reference data):\n')[1].split('\n\nCited verbatim sources')[0]);
+            verdicts=parsedClaims.map(c=>({claimId:c.claimId,verdict:'supported',rationale:'verified '+c.claimId}));
+          }
+          this.emit('notification',{method:'item/completed',params:{threadId:p.threadId,turnId,item:{type:'agentMessage',id:turnId+'-i',text:JSON.stringify({verdicts})}}});
+          this.emit('notification',{method:'turn/completed',params:{threadId:p.threadId,turn:{id:turnId,status:'completed'}}});
+        });
+      }else if(p.outputSchema?.properties?.markdown){
+        setImmediate(()=>{
+          if(this.closed)return;
+          const srcs=store.sources(id);
+          const text=JSON.stringify({
+            markdown:'## Recovery note',
+            feedback:{findings:[{id:'rec-1',kind:'new',summary:'Recovered finding',sourceIds:[srcs[0].uid],evidenceIds:[]}],questions:[],nextDirections:[]}
+          });
+          this.emit('notification',{method:'item/completed',params:{threadId:p.threadId,turnId,item:{type:'agentMessage',id:turnId+'-i',text}}});
+          this.emit('notification',{method:'turn/completed',params:{threadId:p.threadId,turn:{id:turnId,status:'completed'}}});
+        });
+      }
+      return {turn:{id:turnId,status:'inProgress'}};
+    }
+    async close(){this.closed=true;return {confirmed:true};}
+  }
+  const runtime=new Runtime(store,{clientFactory:()=>new RotationVerifierHost()});
+  const id=store.prepare({goal:'Test verifier rotation and retry',context:'ctx',requestId:'vrot-1'});
+  t.after(async()=>{await runtime.close();store.close();rmSync(dir,{recursive:true,force:true});});
+
+  // Create huge sources (>80 KB each) so prompt capping & verifier thread rotation both trigger
+  const hugeTextA='ALPHA_VERBATIM_'+'A'.repeat(80000)+'_END_A';
+  const hugeTextB='BETA_VERBATIM_'+'B'.repeat(80000)+'_END_B';
+  const hugeTextC='GAMMA_VERBATIM_'+'C'.repeat(80000)+'_END_C';
+  const s1=store.source(id,{turnId:'s1',threadId:'t',thinker:1,round:1,model:'m',text:hugeTextA});
+  const s2=store.source(id,{turnId:'s2',threadId:'t',thinker:1,round:2,model:'m',text:hugeTextB});
+  const s3=store.source(id,{turnId:'s3',threadId:'t',thinker:1,round:3,model:'m',text:hugeTextC});
+  store.record(id,s1.sequence,'## Rev 1',{
+    findings:[
+      {id:'c1',kind:'new',summary:'Claim 1',sourceIds:[s1.uid],evidenceIds:[]},
+      {id:'c2',kind:'new',summary:'Claim 2 omitted first pass',sourceIds:[s1.uid],evidenceIds:[]}
+    ],questions:[],nextDirections:[]
+  });
+
+  // Create a run with cross-backend verifier in stopped state so we can test both verifyLoop AND recordOnly cross-backend init!
+  store.reserve(id,configuration({
+    thinkers:[{backend:'codex',modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],
+    tracker:{backend:'codex',modelId:'gpt-6.1-terra',speedId:'priority',reasoning:'max'},
+    verifier:{backend:'claude',modelId:'claude-sonnet-5-5'},
+    maxRounds:1,maxMinutes:1
+  }));
+  store.save(id,'stopped',{termination:{status:'confirmed',basis:'test'}},1);
+
+  // Trigger recordOnly recovery -> MUST initialize BOTH codex (tracker) AND claude (verifier)!
+  await runtime.control(id,'recover_recording');
+  const recRun=runtime.runs.get(id);
+  await recRun.task;
+  assert.deepEqual(host.inits[0].backends.sort(),['claude','codex'],'recordOnly recovery must initialize cross-backend verifierChoice');
+
+  // Verify partial response behavior & rotation directly on a fresh live run object
+  const id2=store.prepare({goal:'Test verifier partial retry and rotation',context:'ctx',requestId:'vrot-2'});
+  const u1=store.source(id2,{turnId:'u1',threadId:'t',thinker:1,round:1,model:'m',text:hugeTextA});
+  const u2=store.source(id2,{turnId:'u2',threadId:'t',thinker:1,round:2,model:'m',text:hugeTextB});
+  const u3=store.source(id2,{turnId:'u3',threadId:'t',thinker:1,round:3,model:'m',text:hugeTextC});
+  store.record(id2,u1.sequence,'## R1',{
+    findings:[
+      {id:'c1',kind:'new',summary:'Claim 1',sourceIds:[u1.uid],evidenceIds:[]},
+      {id:'c2',kind:'new',summary:'Claim 2 omitted first pass',sourceIds:[u1.uid],evidenceIds:[]}
+    ],questions:[],nextDirections:[]
+  });
+  verifierCallCount=0;released.length=0;verifierThreadIds.length=0;verifierPrompts.length=0;
+  // Build a controlled run by starting and pausing immediately
+  const dir3=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'goal-loop-vrot3-'));
+  const store3=new Store(dir3);
+  const released3=[],vThreads3=[];
+  let vCalls3=0,holdLateVerifier=null;
+  class ControlledVerifierHost extends EventEmitter{
+    constructor(){super();this.closed=false;this.threads=[];}
+    async initialize(){this.account={type:'chatgpt'};return this;}
+    validate(){}
+    async thread(choice){const a={threadId:'cv-'+this.threads.length,model:choice.modelId,modelProvider:'codex',serviceTier:choice.speedId,reasoningEffort:choice.reasoning};this.threads.push(a);return a;}
+    async release(tid){released3.push(tid);}
+    async request(method,p){
+      if(method==='turn/interrupt')return {};
+      const turnId='cvt-'+Math.random();
+      if(p.outputSchema?.properties?.verdicts){
+        vCalls3++;
+        vThreads3.push(p.threadId);
+        const promptText=p.input[0].text;
+        const respond=()=>{
+          if(this.closed)return;
+          const claims=JSON.parse(promptText.split('Findings to verify (reference data):\n')[1].split('\n\nCited verbatim sources')[0]);
+          const verdicts=vCalls3===1
+            ?claims.filter(c=>c.claimId!=='c2').map(c=>({claimId:c.claimId,verdict:'supported',rationale:'ok '+c.claimId}))
+            :claims.map(c=>({claimId:c.claimId,verdict:'supported',rationale:'ok '+c.claimId}));
+          this.emit('notification',{method:'item/completed',params:{threadId:p.threadId,turnId,item:{type:'agentMessage',id:turnId+'-i',text:JSON.stringify({verdicts})}}});
+          this.emit('notification',{method:'turn/completed',params:{threadId:p.threadId,turn:{id:turnId,status:'completed'}}});
+        };
+        if(holdLateVerifier==='hold'){holdLateVerifier=respond;}
+        else setImmediate(respond);
+      }
+      return {turn:{id:turnId,status:'inProgress'}};
+    }
+    async close(){this.closed=true;return {confirmed:true};}
+  }
+  const rt3=new Runtime(store3,{clientFactory:()=>new ControlledVerifierHost()});
+  t.after(async()=>{await rt3.close();store3.close();rmSync(dir3,{recursive:true,force:true});});
+  const id3=store3.prepare({goal:'Rotation, omission retry, and late shutdown guard',context:'ctx',requestId:'v3'});
+  const x1=store3.source(id3,{turnId:'x1',threadId:'t',thinker:1,round:1,model:'m',text:hugeTextA});
+  const x2=store3.source(id3,{turnId:'x2',threadId:'t',thinker:1,round:2,model:'m',text:hugeTextB});
+  const x3=store3.source(id3,{turnId:'x3',threadId:'t',thinker:1,round:3,model:'m',text:hugeTextC});
+  store3.record(id3,x1.sequence,'## R1',{
+    findings:[
+      {id:'c1',kind:'new',summary:'Claim 1',sourceIds:[x1.uid],evidenceIds:[]},
+      {id:'c2',kind:'new',summary:'Claim 2 omitted first pass',sourceIds:[x1.uid],evidenceIds:[]}
+    ],questions:[],nextDirections:[]
+  });
+  rt3.start(id3,{thinkers:[{modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],maxRounds:4,maxMinutes:1});
+  const run3=rt3.runs.get(id3);
+  for(let n=0;n<100&&run3.state!=='running';n++)await new Promise(r=>setImmediate(r));
+  // Pass 1: verifier omits c2 -> c2 NOT persisted as synthetic unverified, audited under verifier/missing_claims
+  await run3.verify();
+  const afterPass1=store3.verifications(id3,store3.latest(id3).sequence);
+  assert.deepEqual(afterPass1.map(v=>v.claim_id),['c1'],'omitted c2 must not be persisted as synthetic unverified');
+  const missingAudits=store3.db.prepare("SELECT data FROM audit WHERE session_id=? AND role='verifier' AND type='missing_claims'").all(id3).map(r=>JSON.parse(r.data));
+  assert.equal(missingAudits.length,1);
+  assert.deepEqual(missingAudits[0].claimIds,['c2']);
+  // Pass 2: verify() retries c2 (not poisoned in priorByHash) and verifies it!
+  await run3.verify();
+  const afterPass2=store3.verifications(id3,store3.latest(id3).sequence);
+  assert.deepEqual(afterPass2.map(v=>v.claim_id).sort(),['c1','c2'],'c2 must be retried and verified on pass 2');
+
+  // Now push enough large claims across batches to exceed VERIFIER_THREAD_BYTES (307200) and trigger rotation + client.release()
+  const bigFindings=[];
+  for(let k=0;k<8;k++){
+    const s=store3.source(id3,{turnId:'big-'+k,threadId:'t',thinker:1,round:4+k,model:'m',text:'BIG_'+k+'_'+'Z'.repeat(60000)});
+    bigFindings.push({id:'big-c-'+k,kind:'new',summary:'Big claim '+k,sourceIds:[s.uid],evidenceIds:[]});
+  }
+  store3.record(id3,store3.sources(id3).at(-1).sequence,'## R2',{findings:bigFindings,questions:[],nextDirections:[]});
+  await run3.verify();
+  assert.ok(run3.metrics.verifierRotations>=1,'verifier thread must rotate when exceeding VERIFIER_THREAD_BYTES');
+  assert.ok(released3.length>=1,'retired verifier thread must be released via client.release()');
+  assert.ok(new Set(vThreads3).size>=2,'verifier must spawn a fresh thread after rotation');
+  // Verbatim sources in SQLite must never be mutated or truncated!
+  assert.equal(store3.sources(id3)[0].text,hugeTextA,'verbatim source text in SQLite must remain untouched');
+
+  // Negative control: late verifier completion after stop/finish must NOT call persist() or corrupt terminal run state
+  const xLate=store3.source(id3,{turnId:'x-late',threadId:'t',thinker:1,round:99,model:'m',text:'Late round text.'});
+  store3.record(id3,xLate.sequence,'## R3',{
+    findings:[{id:'late-c',kind:'new',summary:'Late claim',sourceIds:[x2.uid],evidenceIds:[]}],questions:[],nextDirections:[]
+  });
+  holdLateVerifier='hold';
+  const lateVerifyPromise=run3.verify();
+  for(let n=0;n<100&&typeof holdLateVerifier!=='function';n++)await new Promise(r=>setImmediate(r));
+  assert.equal(typeof holdLateVerifier,'function');
+  const finishLate=holdLateVerifier;
+  await rt3.control(id3,'stop');
+  assert.equal(rt3.status(id3).state,'stopped');
+  let persistCallsAfterStop=0,exportCallsAfterStop=0;
+  const origPersist=run3.persist.bind(run3),origScheduleExport=run3.scheduleExport.bind(run3);
+  run3.persist=()=>{persistCallsAfterStop++;return origPersist();};
+  run3.scheduleExport=()=>{exportCallsAfterStop++;return origScheduleExport();};
+  finishLate();
+  await lateVerifyPromise;
+  assert.equal(persistCallsAfterStop,0,'late verifier completion after stop must not call persist()');
+  assert.equal(exportCallsAfterStop,0,'late verifier completion after stop must not call scheduleExport()');
+  assert.equal(store3.run(id3).state,'stopped','terminal run state must stay intact');
 });

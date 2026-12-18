@@ -196,3 +196,67 @@ test('release() ends one thread without failing a turn event', async t => {
   assert.ok(!events.some(e => e.method === 'turn/completed'));
   await assert.rejects(host.request('turn/start', {threadId: a.threadId, input: [{type: 'text', text: 'x'}]}), /Unknown ACP thread/);
 });
+
+test('ACP tracker crash with recorderRetries=0 enters blocked with uncertain=false and recovers on recover_recording', async t => {
+  const {mkdtempSync, rmSync} = await import('node:fs');
+  const {Store} = await import('../native/store.mjs');
+  const {Runtime} = await import('../native/runtime.mjs');
+  const {HostRouter} = await import('../native/router.mjs');
+  const dir = mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP || tmpdir(), 'loop-acp-crash-'));
+  const crashMarker = path.join(dir, 'acp-crashed.flag');
+  const store = new Store(dir);
+  const runtime = new Runtime(store, {
+    clientFactory: o => new HostRouter({
+      ...o,
+      factories: {
+        devin: o2 => new AcpHost({
+          ...o2,
+          commands: {devin: {command: process.execPath, args: [fake]}},
+          env: {...process.env, FAKE_ACP_CRASH_ONCE: crashMarker, FAKE_ACP_CRASH_CODE: '137'}
+        })
+      }
+    })
+  });
+  t.after(async () => { await runtime.close(); store.close(); rmSync(dir, {recursive: true, force: true}); });
+  const id = store.prepare({goal: 'Verify ACP tracker crash recovery', context: 'ctx', requestId: 'acp-crash-1'});
+  runtime.start(id, {thinkers: [swe], tracker: swe, continuous: true, recorderRetries: 0});
+  // Wait for tracker to crash and enter blocked with uncertain: false while run stays active.
+  let sawBlocked = false;
+  for (let n = 0; n < 400; n++) {
+    const st = runtime.status(id);
+    if (st.run?.recorder?.status === 'blocked') {
+      sawBlocked = true;
+      assert.equal(st.run.recorder.uncertain, false, 'threadClosed crash must not mark recorder uncertain');
+      break;
+    }
+    await new Promise(r => setTimeout(r, 15));
+  }
+  assert.equal(sawBlocked, true, 'ACP tracker should enter blocked after crashing with recorderRetries=0');
+  await runtime.control(id, 'pause');
+  for (let n = 0; n < 200 && runtime.status(id).state !== 'paused'; n++) await new Promise(r => setTimeout(r, 15));
+  await runtime.control(id, 'recover_recording');
+  for (let n = 0; n < 400; n++) {
+    const st = runtime.status(id);
+    if (st.run?.recorder?.status === 'current' && st.run.recorder.pendingSources === 0) break;
+    await new Promise(r => setTimeout(r, 15));
+  }
+  const recovered = runtime.status(id);
+  assert.equal(recovered.run.recorder.status, 'current');
+  assert.equal(recovered.run.recorder.pendingSources, 0);
+  assert.ok(recovered.run.metrics.trackerRotations >= 1, 'recover_recording must rotate to a fresh ACP tracker');
+  assert.ok(store.sources(id).length >= 1);
+  await runtime.control(id, 'stop');
+});
+
+test('pre-dispatch closed ACP thread tags threadClosed and turnEnded', async t => {
+  const {host, run} = await setupHost(t);
+  const a = await host.thread(swe, 'x');
+  const died = await run(a.threadId, '[die]');
+  assert.equal(died.done.status, 'failed');
+  assert.equal(died.done.threadClosed, true);
+  await assert.rejects(host.request('turn/start', {threadId: a.threadId, input: [{type: 'text', text: 'x'}]}), err => {
+    assert.equal(err.threadClosed, true);
+    assert.equal(err.turnEnded, true);
+    return /closed/.test(err.message);
+  });
+});

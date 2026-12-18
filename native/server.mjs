@@ -1,6 +1,7 @@
 import {createServer} from 'node:http';
 import {readFileSync} from 'node:fs';
 import studioHTML from '../worker/ui.js';
+import {readSeed} from './tools.mjs';
 
 const script=readFileSync(new URL('./browser.js',import.meta.url),'utf8');
 // The shared view exposes an explicit native adapter; it never rewrites its DOM.
@@ -31,13 +32,17 @@ export async function serve(runtime,{port=0}={}){
       }
       if(req.method!=='POST')return send(404,{error:'Not found'});
       if(req.headers.origin!==origin||!req.headers['content-type']?.includes('application/json'))return send(403,{error:'Same-origin JSON requests required'});
-      const maxBody=url.pathname==='/api/runtime/evidence-upload'?8*1024*1024:600000;
+      const maxBody=url.pathname==='/api/runtime/evidence-upload'?28*1024*1024:600000;
       const chunks=[];let receivedBytes=0;for await(const chunk of req){receivedBytes+=chunk.length;if(receivedBytes>maxBody)throw new Error('Request too large');chunks.push(chunk);}
       const input=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks,receivedBytes)));let result;
       if(url.pathname==='/api/tools'&&input.name==='session_status')result=runtime.status(input.arguments?.sessionId,{includeDrafts:true});
-      else if(url.pathname==='/api/runtime/start')result=runtime.start(input.sessionId,input.configuration);
+      else if(url.pathname==='/api/runtime/start'){
+        const hasSessionId=input.sessionId!==undefined&&input.sessionId!==null&&input.sessionId!=='';
+        const targetId=hasSessionId?input.sessionId:runtime.store.prepare(readSeed(input));
+        result=runtime.start(targetId,input.configuration);
+      }
       else if(url.pathname==='/api/runtime/control')result=await runtime.control(input.sessionId,input.action,{trackerContextBytes:input.trackerContextBytes});
-      else if(url.pathname==='/api/runtime/evidence'||url.pathname==='/api/runtime/evidence-upload')result=runtime.evidence(input.sessionId,input.evidence);
+      else if(url.pathname==='/api/runtime/evidence'||url.pathname==='/api/runtime/evidence-upload')result=runtime.evidence(input.sessionId,input.evidence,{allowFilePath:false});
       else if(url.pathname==='/api/runtime/content')result=runtime.store.content(input.sessionId);
       else if(url.pathname==='/api/runtime/sections')result=runtime.store.sections(input.sessionId);
       else if(url.pathname==='/api/runtime/search')result=runtime.store.search(input);

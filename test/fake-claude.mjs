@@ -1,6 +1,7 @@
 // Stand-in for `claude -p --input-format stream-json --output-format stream-json`.
 // The scenario is chosen by a keyword in each user message.
 import {StringDecoder} from 'node:string_decoder';
+import {existsSync,writeFileSync} from 'node:fs';
 const arg=n=>{const i=process.argv.indexOf(n);return i>=0?process.argv[i+1]:undefined;};
 const model=arg('--model'),schema=process.argv.includes('--json-schema');
 const out=o=>process.stdout.write(JSON.stringify(o)+'\n');
@@ -13,6 +14,7 @@ function turn(text){
   if(kw==='apikey'){init({apiKeySource:'ANTHROPIC_API_KEY'});return;}
   init();
   if(kw==='die'){process.exit(3);}
+  if(schema&&process.env.FAKE_CLAUDE_CRASH_ONCE&&!existsSync(process.env.FAKE_CLAUDE_CRASH_ONCE)){writeFileSync(process.env.FAKE_CLAUDE_CRASH_ONCE,'1');process.exit(Number(process.env.FAKE_CLAUDE_CRASH_CODE||137));}
   if(kw==='tool'){out({type:'stream_event',event:{type:'content_block_start',index:0,content_block:{type:'tool_use',name:'Bash'}}});return;}
   if(kw==='slow'){out({type:'stream_event',event:{type:'content_block_start',index:0,content_block:{type:'text'}}});out({type:'stream_event',event:{type:'content_block_delta',index:0,delta:{type:'text_delta',text:'partial '}}});return;}
   if(kw==='limit'){out({type:'result',subtype:'success',is_error:true,result:'Claude AI usage limit reached'});active=null;return;}

@@ -4,7 +4,10 @@ import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {Store} from '../native/store.mjs';
+import {Runtime} from '../native/runtime.mjs';
+import {serve} from '../native/server.mjs';
 import {readSeed,toolService,schemas} from '../native/tools.mjs';
+import {EventEmitter} from 'node:events';
 
 function dir(t){const d=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'loop-seed-'));t.after(()=>rmSync(d,{recursive:true,force:true}));return d;}
 
@@ -36,4 +39,68 @@ test('goal_loop_start stores file content and stays idempotent on retry',async t
   assert.equal(a.id,b.id);assert.equal(store.workspace(a.id).context,'Seed from an earlier run.\n'.repeat(8000));assert.equal(started[0].configuration.maxRounds,3);
   assert.deepEqual(schemas.goal_loop_start.inputSchema.required,['requestId']);
   store.close();
+});
+
+test('POST /api/runtime/start accepts seed fields without sessionId, stays idempotent, and rejects invalid seeds',async t=>{
+  const d=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'loop-seed-'));
+  const store=new Store(path.join(d,'data'));
+  const contextPath=path.join(d,'pass1-context.md');
+  writeFileSync(contextPath,'Compacted Pass 1 synthesis for Apex.');
+  class SeedFakeHost extends EventEmitter{
+    constructor(){super();this.threads=[];this.closed=false;}
+    async initialize(){this.account={type:'chatgpt'};return this;}
+    validate(){}
+    catalog(){return {verified:true};}
+    async thread(choice){const a={threadId:'t-'+this.threads.length,model:choice.modelId,modelProvider:choice.backend||'codex',serviceTier:choice.speedId,reasoningEffort:choice.reasoning};this.threads.push(a);return a;}
+    async request(method,p){
+      if(method==='turn/interrupt')return {};
+      const turnId='turn-'+Math.random();
+      setImmediate(()=>{
+        if(this.closed)return;
+        const text=p.outputSchema?JSON.stringify({markdown:'## Note\n\nRecorded.',feedback:{findings:[],questions:[],nextDirections:[]}}):'Seeded round output.\n<!-- loop:continue -->';
+        this.emit('notification',{method:'item/completed',params:{threadId:p.threadId,turnId,item:{type:'agentMessage',id:turnId+'-i',text}}});
+        this.emit('notification',{method:'turn/completed',params:{threadId:p.threadId,turn:{id:turnId,status:'completed'}}});
+      });
+      return {turn:{id:turnId,status:'inProgress'}};
+    }
+    async close(){this.closed=true;return {confirmed:true};}
+  }
+  const runtime=new Runtime(store,{clientFactory:()=>new SeedFakeHost()});
+  const web=await serve(runtime);
+  t.after(async()=>{await web.close();await runtime.close();store.close();rmSync(d,{recursive:true,force:true});});
+  const post=(route,body)=>fetch(web.origin+route,{method:'POST',headers:{origin:web.origin,'content-type':'application/json'},body:JSON.stringify(body)});
+  const cfg={thinkers:[{backend:'codex',modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],maxRounds:1,maxMinutes:1};
+
+  // Positive control: start with goal + contextFile + deterministic requestId (no sessionId)
+  const payload={requestId:'pod-tournament-1:pod-a',goal:'Synthesize topology',contextFile:contextPath,configuration:cfg};
+  const r1=await post('/api/runtime/start',payload);
+  assert.equal(r1.status,200);
+  const s1=await r1.json();
+  assert.ok(s1.id);
+  assert.equal(s1.goal,'Synthesize topology');
+  assert.equal(store.workspace(s1.id).context,'Compacted Pass 1 synthesis for Apex.');
+  // Idempotent retry returns the same session without re-admitting
+  const r2=await post('/api/runtime/start',payload);
+  assert.equal(r2.status,200);
+  const s2=await r2.json();
+  assert.equal(s2.id,s1.id);
+  await runtime.runs.get(s1.id).task;
+  assert.equal(runtime.status(s1.id).state,'limited');
+
+  // Negative controls: conflicting context + contextFile, relative contextFile, missing goal, >4 thinkers
+  const conflict=await post('/api/runtime/start',{requestId:'bad-1',goal:'G',context:'inline',contextFile:contextPath,configuration:cfg});
+  assert.equal(conflict.status,400);
+  assert.match((await conflict.json()).error,/not both/i);
+
+  const rel=await post('/api/runtime/start',{requestId:'bad-2',goal:'G',contextFile:'relative/seed.md',configuration:cfg});
+  assert.equal(rel.status,400);
+  assert.match((await rel.json()).error,/absolute path/i);
+
+  const noGoal=await post('/api/runtime/start',{requestId:'bad-3',context:'ctx',configuration:cfg});
+  assert.equal(noGoal.status,400);
+  assert.match((await noGoal.json()).error,/goal or goalFile/i);
+
+  const tooMany=await post('/api/runtime/start',{requestId:'bad-4',goal:'G',configuration:{thinkers:[cfg.thinkers[0],cfg.thinkers[0],cfg.thinkers[0],cfg.thinkers[0],cfg.thinkers[0]],maxRounds:1,maxMinutes:1}});
+  assert.equal(tooMany.status,400);
+  assert.match((await tooMany.json()).error,/1–4 thinkers/);
 });
