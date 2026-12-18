@@ -60,7 +60,7 @@ export class HostRouter extends EventEmitter {
         const factory = this.factories[id];
         if (!factory) throw new Error(`Unknown backend ${id}.` + (id.startsWith('openai:') && this.unavailable.endpoints ? ` Endpoints are unavailable: ${this.unavailable.endpoints}.` : '') + ' Read goal_loop_catalog for the backends this installation offers.');
         host = factory({cwd: this.cwd});
-        this.wire(host, id === 'codex');
+        this.wire(host, id === 'codex', id);
         await host.initialize();
         if (id === 'codex') this.codexIdentity = host.proc?.pid ? await processIdentityAsync(host.proc.pid) : null;
         this.hosts.set(id, host);
@@ -76,11 +76,15 @@ export class HostRouter extends EventEmitter {
   }
   get codex() { return this.hosts.get('codex') ?? null; }
   get claude() { return this.hosts.get('claude') ?? null; }
-  wire(host, global) {
+  wire(host, global, backend) {
     host.on('notification', m => this.emit('notification', m));
     host.on('forbiddenRequest', m => this.emit('forbiddenRequest', m));
     // Only the shared Codex app-server can take every Codex thread down at once.
-    if (global) host.on('disconnect', e => this.emit('disconnect', e));
+    if (global) host.on('disconnect', e => {
+      const err = e instanceof Error ? e : new Error(String(e ?? 'Host disconnected'));
+      if (backend && !err.backend) err.backend = backend;
+      this.emit('disconnect', err);
+    });
   }
   hostFor(selection) {
     const id = backendOf(selection), host = this.hosts.get(id);

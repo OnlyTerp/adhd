@@ -102,7 +102,7 @@ class OpenAIThread {
   }
   notify(turnId, method, params = {}) { this.host.emit('notification', {method, params: {threadId: this.id, turnId, ...params}}); }
   start(text, outputSchema) {
-    if (this.closed) throw new Error('OpenAI-compatible thread is closed');
+    if (this.closed) { const e = new Error('OpenAI-compatible thread is closed'); e.threadClosed = true; e.turnEnded = true; throw e; }
     if (this.turn) throw new Error('Concurrent turn on one OpenAI-compatible thread');
     if ((outputSchema ? JSON.stringify(outputSchema) : null) !== this.schema) throw new Error('An OpenAI-compatible thread fixes its output schema when admitted');
     const id = randomUUID();

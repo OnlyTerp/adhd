@@ -196,3 +196,102 @@ test('every thinker round restates the objective and checks for drift', async t 
   for (const p of prompts) assert.ok(p.includes('UNIQUE-OBJECTIVE-7731'));
   for (const p of prompts.slice(1)) assert.match(p, /drifted into a sub-problem/);
 });
+
+test('Claude tracker crash (exit 137) retires dead actor, rotates to a fresh tracker, and records cleanly', async t => {
+  const dir = mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP || tmpdir(), 'loop-claude-crash-')), store = new Store(dir);
+  const crashMarker = path.join(dir, 'crashed.flag');
+  const runtime = new Runtime(store, {
+    clientFactory: o => new HostRouter({
+      ...o,
+      codexFactory: () => { throw new Error('Codex must not start'); },
+      claudeFactory: o2 => new ClaudeHost({
+        ...o2, exe: process.execPath, exeArgs: [fake],
+        env: {...process.env, FAKE_CLAUDE_CRASH_ONCE: crashMarker, FAKE_CLAUDE_CRASH_CODE: '137'}
+      })
+    })
+  });
+  t.after(async () => { await runtime.close(); store.close(); rmSync(dir, {recursive: true, force: true}); });
+  const id = store.prepare({goal: 'Survive mid-turn Claude tracker crash.', context: 'ctx', requestId: 'claude-crash-1'});
+  runtime.start(id, {thinkers: [opus], maxRounds: 2, maxMinutes: 1, recorderRetries: 1});
+  await runtime.runs.get(id).task;
+  const s = runtime.status(id);
+  assert.notEqual(s.state, 'failed');
+  assert.equal(s.run.recorder.status, 'current');
+  assert.equal(s.run.recorder.uncertain, false);
+  assert.equal(s.run.recorder.pendingSources, 0);
+  assert.ok(s.run.metrics.trackerRotations >= 1, 'trackerRotations should increment when dead tracker rotates');
+  assert.equal(store.sources(id).length, 2);
+});
+
+test('mixed-backend Codex tracker disconnect blocks only the recorder and leaves Claude thinker uninterrupted', async t => {
+  const {EventEmitter} = await import('node:events');
+  const dir = mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP || tmpdir(), 'loop-mixed-disc-')), store = new Store(dir);
+  let codexHost;
+  class FakeCodexTrackerHost extends EventEmitter {
+    constructor() { super(); this.closed = false; this.threads = []; this.started = 0; codexHost = this; }
+    async initialize() { this.account = {type: 'chatgpt'}; return this; }
+    validate() {}
+    catalog() { return {source: 'fake codex', capabilities: {}, models: [{id: 'gpt-6.1-terra', speeds: [{id: 'priority'}], efforts: ['max']}]}; }
+    async thread(choice) {
+      const a = {threadId: 'codex-t-' + this.threads.length, model: choice.modelId, modelProvider: 'openai', serviceTier: choice.speedId, reasoningEffort: choice.reasoning};
+      this.threads.push(a);
+      return a;
+    }
+    async request(method) {
+      if (method === 'account/rateLimits/read') return {rateLimits: {limitId: 'codex', primary: {usedPercent: 10}}, ordinaryUsageAllowed: true};
+      if (method === 'turn/interrupt') return {};
+      this.started++;
+      // Disconnect Codex mid-run on first tracker turn!
+      setImmediate(() => this.emit('disconnect', new Error('Codex app-server disconnected')));
+      return {turn: {id: 'codex-turn-' + this.started, status: 'inProgress'}};
+    }
+    async release() {}
+    async close() { this.closed = true; return {confirmed: true}; }
+  }
+  const runtime = new Runtime(store, {
+    clientFactory: o => new HostRouter({
+      ...o,
+      codexFactory: () => new FakeCodexTrackerHost(),
+      claudeFactory: o2 => new ClaudeHost({...o2, exe: process.execPath, exeArgs: [fake]})
+    })
+  });
+  t.after(async () => { await runtime.close(); store.close(); rmSync(dir, {recursive: true, force: true}); });
+  const id = store.prepare({goal: 'Keep Claude thinker alive if Codex tracker disconnects.', context: 'ctx', requestId: 'mixed-disc-1'});
+  runtime.start(id, {
+    thinkers: [opus],
+    tracker: {backend: 'codex', modelId: 'gpt-6.1-terra', speedId: 'priority', reasoning: 'max'},
+    maxRounds: 3, maxMinutes: 1
+  });
+  await runtime.runs.get(id).task;
+  const s = runtime.status(id);
+  assert.notEqual(s.state, 'failed', 'Claude thinker must not fail when tracker-only Codex disconnects');
+  assert.equal(s.run.error, null);
+  assert.equal(s.run.recorder.status, 'blocked');
+  assert.equal(store.sources(id).length, 3, 'Claude thinker completed all 3 configured rounds');
+  const doc = store.document(id);
+  for (const src of store.sources(id)) assert.ok(doc.includes(src.text), 'Every round preserved verbatim in studio.sqlite');
+  assert.ok(codexHost.started >= 1);
+});
+
+test('pre-dispatch closed Claude and OpenAI threads tag threadClosed and turnEnded', async t => {
+  const {host, run} = await setupHost(t);
+  const a = await host.thread(opus, thinkerInstructions);
+  const died = await run(a.threadId, '[die]');
+  assert.equal(died.done.status, 'failed');
+  assert.equal(died.done.threadClosed, true);
+  await assert.rejects(host.request('turn/start', {threadId: a.threadId, input: [{type: 'text', text: 'x'}]}), err => {
+    assert.equal(err.threadClosed, true);
+    assert.equal(err.turnEnded, true);
+    return /closed/.test(err.message);
+  });
+  const {OpenAICompatibleHost} = await import('../native/openai.mjs');
+  const ohost = await new OpenAICompatibleHost({name: 'local', baseUrl: 'http://127.0.0.1:1/v1', billing: 'local', models: [{id: 'm1', contextTokens: 8192}]}, {fetch: async () => { throw new Error('no network'); }}).initialize();
+  const ot = await ohost.thread({backend: 'openai:local', modelId: 'm1', speedId: 'standard', reasoning: 'default'}, 'sys');
+  await ohost.threads.get(ot.threadId).stop();
+  await assert.rejects(ohost.request('turn/start', {threadId: ot.threadId, input: [{type: 'text', text: 'x'}]}), err => {
+    assert.equal(err.threadClosed, true);
+    assert.equal(err.turnEnded, true);
+    return /closed/.test(err.message);
+  });
+  await ohost.close();
+});

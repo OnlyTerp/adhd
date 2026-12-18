@@ -109,10 +109,10 @@ class ClaudeThread {
     this.proc.once('error', e => this.dead(e));
     this.proc.once('close', (code, signal) => this.dead(new Error(`Claude process exited (${code ?? signal})${this.stderr ? ': ' + this.stderr.trim().split('\n').pop() : ''}`)));
   }
-  write(msg) { if (this.closed) throw new Error('Claude thread is closed'); this.proc.stdin.write(JSON.stringify(msg) + '\n'); }
+  write(msg) { if (this.closed) { const e = new Error('Claude thread is closed'); e.threadClosed = true; e.turnEnded = true; throw e; } this.proc.stdin.write(JSON.stringify(msg) + '\n'); }
   notify(turnId, method, params = {}) { this.host.emit('notification', {method, params: {threadId: this.id, turnId, ...params}}); }
   start(text, outputSchema) {
-    if (this.closed) throw new Error('Claude thread is closed');
+    if (this.closed) { const e = new Error('Claude thread is closed'); e.threadClosed = true; e.turnEnded = true; throw e; }
     if (this.turn) throw new Error('Concurrent turn on one Claude thread');
     if ((outputSchema ? JSON.stringify(outputSchema) : null) !== this.schema) throw new Error('A Claude thread fixes its output schema when admitted');
     const id = randomUUID();
@@ -211,7 +211,7 @@ class ClaudeThread {
     try { this.proc.stdin.end(); } catch {}
     const t = this.turn; this.turn = null;
     // During an owned shutdown the runtime settles outstanding turns itself.
-    if (t && !this.released && !this.host.closing) this.notify(t.id, 'turn/completed', {turn: {id: t.id, status: 'failed', error: {message: error.message}}});
+    if (t && !this.released && !this.host.closing) this.notify(t.id, 'turn/completed', {turn: {id: t.id, status: 'failed', threadClosed: true, error: {message: error.message}}});
     if (this.proc.exitCode === null && this.proc.signalCode === null) killTree(this.proc);
   }
   exited() { return this.proc.exitCode !== null || this.proc.signalCode !== null; }

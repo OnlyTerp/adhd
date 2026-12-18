@@ -1,7 +1,7 @@
 import {homedir} from 'node:os';
 import {join as joinPath} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {mkdirSync,writeFileSync,renameSync,readFileSync,existsSync} from 'node:fs';
+import {mkdirSync,writeFileSync,renameSync,readFileSync,existsSync,statSync,rmSync} from 'node:fs';
 import path from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
@@ -12,8 +12,33 @@ export const terminalStates=['completed','stopped','failed','interrupted','limit
 export const VERDICTS=['supported','unsupported','contradicted','unverified'];
 export const SEARCH_RECORD_TYPES=['objective','round','note','evidence'];
 const ALLOWED_IMAGE_TYPES={'image/png':'png','image/jpeg':'jpg','image/webp':'webp'};
+const ASSET_ID_RE=/^[a-zA-Z0-9_-]{1,128}$/;
 const MAX_IMAGE_BYTES=5*1024*1024;
+const MAX_IMAGE_BASE64_CHARS=Math.ceil(MAX_IMAGE_BYTES/3)*4;
 const MAX_ATTACHMENTS_PER_EVIDENCE=4;
+const sanitizeAssetFilename=(raw,fallback)=>String(raw||'').trim().replace(/[/\\<>:"|?*\[\]\x00-\x1f]+/g,'_').slice(0,128)||fallback;
+function confinedPath(baseDir,fileName){
+  const resolvedBase=path.resolve(baseDir);
+  const resolvedTarget=path.resolve(resolvedBase,fileName);
+  const prefix=resolvedBase.endsWith(path.sep)?resolvedBase:resolvedBase+path.sep;
+  if(!resolvedTarget.startsWith(prefix)||path.dirname(resolvedTarget)!==resolvedBase)throw new Error('Asset path escapes confined directory');
+  return resolvedTarget;
+}
+function decodeImageBase64(raw,{allowDataUrl=false}={}){
+  if(typeof raw!=='string')throw new Error('Invalid base64 image data');
+  let body=raw;
+  if(allowDataUrl){
+    if(body.length>MAX_IMAGE_BASE64_CHARS+262144)throw new Error('Image attachment must be 1 byte to 5 MiB');
+    body=body.replace(/^data:image\/[a-z+]+;base64,/i,'').replace(/\s+/g,'');
+  }else{
+    if(body.length>MAX_IMAGE_BASE64_CHARS)throw new Error('Package asset base64 exceeds 5 MiB limit');
+  }
+  if(!body||body.length>MAX_IMAGE_BASE64_CHARS)throw new Error(body?'Image attachment must be 1 byte to 5 MiB':'Invalid base64 image data');
+  if(body.length%4!==0||!/^[A-Za-z0-9+/]+={0,2}$/.test(body))throw new Error('Invalid base64 image data');
+  const buf=Buffer.from(body,'base64');
+  if(!buf.length||buf.length>MAX_IMAGE_BYTES)throw new Error('Image attachment must be 1 byte to 5 MiB');
+  return buf;
+}
 export const digest=value=>createHash('sha256').update(typeof value==='string'?value:JSON.stringify(value)).digest('hex');
 const digestBuffer=buf=>createHash('sha256').update(buf).digest('hex');
 const iso=()=>new Date().toISOString();
@@ -48,7 +73,7 @@ function formatSnippet(raw){
   if(typeof raw!=='string')return '';
   return raw.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('\u0001','<mark>').replaceAll('\u0002','</mark>');
 }
-function parseAttachments(attachments){
+function parseAttachments(attachments,{allowFilePath=true}={}){
   if(attachments===undefined||attachments===null)return [];
   if(!Array.isArray(attachments))throw new Error('attachments must be an array');
   if(attachments.length>MAX_ATTACHMENTS_PER_EVIDENCE)throw new Error('At most '+MAX_ATTACHMENTS_PER_EVIDENCE+' image attachments per evidence record');
@@ -57,16 +82,22 @@ function parseAttachments(attachments){
     const mimeType=String(att.mimeType||'').toLowerCase();
     const ext=ALLOWED_IMAGE_TYPES[mimeType];
     if(!ext)throw new Error('Unsupported image attachment type: '+(att.mimeType||'unknown')+'. Only PNG, JPEG, and WebP are allowed.');
+    const hasBase64=att.dataBase64!==undefined;
+    const hasFilePath=att.filePath!==undefined;
+    if(hasFilePath&&!allowFilePath)throw new Error('filePath image attachments are not allowed over HTTP; supply dataBase64 instead');
+    if(hasBase64&&hasFilePath)throw new Error('Image attachment must supply either dataBase64 or filePath, not both');
     const rawName=typeof att.filename==='string'&&att.filename.trim()?att.filename.trim():'image-'+(i+1)+'.'+ext;
-    const filename=rawName.replace(/[/\\<>:"|?*\x00-\x1f]+/g,'_').slice(0,128)||('image-'+(i+1)+'.'+ext);
+    const filename=sanitizeAssetFilename(rawName,'image-'+(i+1)+'.'+ext);
     let buf;
     if(typeof att.dataBase64==='string'){
-      const b64=att.dataBase64.replace(/^data:image\/[a-z+]+;base64,/i,'').trim();
-      if(!b64||!/^[A-Za-z0-9+/=\s]+$/.test(b64))throw new Error('Invalid base64 image data');
-      buf=Buffer.from(b64,'base64');
+      buf=decodeImageBase64(att.dataBase64,{allowDataUrl:true});
     }else if(typeof att.filePath==='string'&&path.isAbsolute(att.filePath)){
+      let stats;
+      try{stats=statSync(att.filePath);}catch(e){throw new Error('Image attachment filePath could not be read ('+(e.code??e.message)+')');}
+      if(!stats.isFile())throw new Error('Image attachment filePath must be a regular file');
+      if(stats.size<1||stats.size>MAX_IMAGE_BYTES)throw new Error('Image attachment must be 1 byte to 5 MiB');
       buf=readFileSync(att.filePath);
-    }else throw new Error('Image attachment needs dataBase64 or absolute filePath');
+    }else throw new Error(allowFilePath?'Image attachment needs dataBase64 or absolute filePath':'Image attachment needs dataBase64');
     if(!validateImageBuffer(buf,mimeType))throw new Error('Image attachment bytes do not match declared type '+mimeType);
     return {filename,mimeType,ext,bytes:buf.length,sha256:digestBuffer(buf),buffer:buf};
   });
@@ -84,15 +115,24 @@ export class Store {
       "CREATE TABLE IF NOT EXISTS controllers(instance TEXT PRIMARY KEY,pid INTEGER NOT NULL,identity TEXT NOT NULL);"+
       "CREATE TABLE IF NOT EXISTS evidence(sequence INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,uid TEXT NOT NULL,request_id TEXT NOT NULL,payload TEXT NOT NULL,hash TEXT NOT NULL,input_revision INTEGER NOT NULL,created_at TEXT NOT NULL,UNIQUE(session_id,request_id));"+
       "CREATE TABLE IF NOT EXISTS packets(session_id TEXT NOT NULL,revision INTEGER NOT NULL,data TEXT NOT NULL,hash TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(session_id,revision));"+
-      "CREATE TABLE IF NOT EXISTS exports(session_id TEXT PRIMARY KEY,source_head INTEGER NOT NULL,revision_head INTEGER NOT NULL,input_revision INTEGER NOT NULL,path TEXT,error TEXT,updated_at TEXT NOT NULL);"+
+      "CREATE TABLE IF NOT EXISTS exports(session_id TEXT PRIMARY KEY,source_head INTEGER NOT NULL,revision_head INTEGER NOT NULL,input_revision INTEGER NOT NULL,verification_head INTEGER NOT NULL DEFAULT 0,path TEXT,error TEXT,updated_at TEXT NOT NULL);"+
       "CREATE TABLE IF NOT EXISTS reservations(session_id TEXT NOT NULL,operation_id TEXT PRIMARY KEY,epoch INTEGER NOT NULL,bytes INTEGER NOT NULL,created_at TEXT NOT NULL);"+
       "CREATE TABLE IF NOT EXISTS verifications(sequence INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,revision_sequence INTEGER NOT NULL,claim_id TEXT NOT NULL,verdict TEXT NOT NULL,rationale TEXT NOT NULL,cited_sources TEXT NOT NULL,cited_evidence TEXT NOT NULL,claim_hash TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(session_id,revision_sequence,claim_id));"+
-      "CREATE TABLE IF NOT EXISTS evidence_assets(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,evidence_uid TEXT NOT NULL,filename TEXT NOT NULL,mime_type TEXT NOT NULL,ext TEXT NOT NULL,bytes INTEGER NOT NULL,sha256 TEXT NOT NULL,created_at TEXT NOT NULL);"+
+      "CREATE TABLE IF NOT EXISTS evidence_assets(id TEXT NOT NULL,session_id TEXT NOT NULL,evidence_uid TEXT NOT NULL,filename TEXT NOT NULL,mime_type TEXT NOT NULL,ext TEXT NOT NULL,bytes INTEGER NOT NULL,sha256 TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(session_id,id));"+
       "CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(session_id UNINDEXED,record_type UNINDEXED,record_id UNINDEXED,title,body,created_at UNINDEXED,tokenize='unicode61');"+
       "CREATE INDEX IF NOT EXISTS source_session ON sources(session_id,sequence);CREATE INDEX IF NOT EXISTS revision_session ON revisions(session_id,sequence);CREATE INDEX IF NOT EXISTS audit_session ON audit(session_id,sequence);CREATE INDEX IF NOT EXISTS verification_session ON verifications(session_id,revision_sequence,sequence);CREATE INDEX IF NOT EXISTS asset_session ON evidence_assets(session_id,evidence_uid);");
-    for(const [table,columns] of Object.entries({runs:{owner_token:"TEXT NOT NULL DEFAULT ''",epoch:'INTEGER NOT NULL DEFAULT 1'},sources:{uid:"TEXT NOT NULL DEFAULT ''",input_revision:'INTEGER NOT NULL DEFAULT 1',feedback_revision:'INTEGER NOT NULL DEFAULT 0'},revisions:{input_revision:'INTEGER NOT NULL DEFAULT 1',feedback:"TEXT NOT NULL DEFAULT '{}' "}})){
+    for(const [table,columns] of Object.entries({runs:{owner_token:"TEXT NOT NULL DEFAULT ''",epoch:'INTEGER NOT NULL DEFAULT 1'},sources:{uid:"TEXT NOT NULL DEFAULT ''",input_revision:'INTEGER NOT NULL DEFAULT 1',feedback_revision:'INTEGER NOT NULL DEFAULT 0'},revisions:{input_revision:'INTEGER NOT NULL DEFAULT 1',feedback:"TEXT NOT NULL DEFAULT '{}' "},exports:{verification_head:'INTEGER NOT NULL DEFAULT 0'}})){
       const known=this.db.prepare('PRAGMA table_info('+table+')').all().map(c=>c.name);
       for(const [name,type] of Object.entries(columns))if(!known.includes(name))this.db.exec('ALTER TABLE '+table+' ADD COLUMN '+name+' '+type);
+    }
+    const assetPkCols=this.db.prepare('PRAGMA table_info(evidence_assets)').all().filter(c=>c.pk>0).map(c=>c.name);
+    if(assetPkCols.length!==2||!assetPkCols.includes('session_id')||!assetPkCols.includes('id')){
+      this.transaction(()=>{
+        this.db.exec("CREATE TABLE evidence_assets_migrated(id TEXT NOT NULL,session_id TEXT NOT NULL,evidence_uid TEXT NOT NULL,filename TEXT NOT NULL,mime_type TEXT NOT NULL,ext TEXT NOT NULL,bytes INTEGER NOT NULL,sha256 TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(session_id,id));"+
+          "INSERT INTO evidence_assets_migrated(id,session_id,evidence_uid,filename,mime_type,ext,bytes,sha256,created_at) SELECT id,session_id,evidence_uid,filename,mime_type,ext,bytes,sha256,created_at FROM evidence_assets;"+
+          "DROP TABLE evidence_assets;ALTER TABLE evidence_assets_migrated RENAME TO evidence_assets;"+
+          "CREATE INDEX IF NOT EXISTS asset_session ON evidence_assets(session_id,evidence_uid);");
+      });
     }
     this.db.exec("UPDATE sources SET uid='source-'||sequence WHERE uid=''");
     this.backfillSearchIndex();
@@ -169,13 +209,19 @@ export class Store {
     return rows.map(a=>({...a,url:'/api/runtime/asset/'+encodeURIComponent(id)+'/'+encodeURIComponent(a.id+'.'+a.ext)}));
   }
   readAsset(sessionId,assetFile){
-    const m=/^([a-zA-Z0-9_-]+)\.(png|jpg|webp)$/.exec(assetFile);
+    if(typeof sessionId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId))throw new Error('Invalid session path');
+    const m=/^([a-zA-Z0-9_-]{1,128})\.(png|jpg|webp)$/.exec(assetFile);
     if(!m)throw new Error('Invalid asset path');
     const row=this.db.prepare('SELECT * FROM evidence_assets WHERE session_id=? AND id=? AND ext=?').get(sessionId,m[1],m[2]);
     if(!row)throw new Error('Unknown evidence asset');
-    const filePath=path.join(this.directory,sessionId,'assets',row.id+'.'+row.ext);
+    if(!ASSET_ID_RE.test(row.id)||ALLOWED_IMAGE_TYPES[row.mime_type]!==row.ext)throw new Error('Invalid evidence asset metadata');
+    const sessionDir=confinedPath(this.directory,sessionId);
+    const assetDir=confinedPath(sessionDir,'assets');
+    const filePath=confinedPath(assetDir,row.id+'.'+row.ext);
     if(!existsSync(filePath))throw new Error('Evidence asset file missing');
-    return {mimeType:row.mime_type,bytes:readFileSync(filePath),sha256:row.sha256,filename:row.filename};
+    const bytes=readFileSync(filePath);
+    if(digestBuffer(bytes)!==row.sha256)throw new Error('Evidence asset integrity mismatch: '+row.id);
+    return {mimeType:row.mime_type,bytes,sha256:row.sha256,filename:row.filename};
   }
   evidence(id){
     const allAssets=this.assets(id),byUid=new Map();
@@ -195,43 +241,54 @@ export class Store {
       for(let i=0,total=0;i<batch.length;i++){total+=Buffer.byteLength(batch[i].text);if(i>0&&total>batchBytes){batch.length=i;break;}}
       const through=batch.at(-1)?.sequence??latest?.through_source??0;
       const validSourceIds=batchLimit?this.db.prepare('SELECT uid FROM sources WHERE session_id=? AND sequence<=?').all(id,through).map(s=>s.uid):[];
-      return {packet,evidence,latest,feedbackRevision,batch,through,validSourceIds};
+      const verifications=latest?this.verifications(id,latest.sequence):[];
+      const verificationSequence=this.db.prepare('SELECT coalesce(max(sequence),0) seq FROM verifications WHERE session_id=?').get(id).seq;
+      return {packet,evidence,latest,feedbackRevision,batch,through,validSourceIds,verifications,verificationSequence};
     },true);
   }
-  submitEvidence(id,{requestId,expectedInputRevision,attachments,...payload}){
+  submitEvidence(id,{requestId,expectedInputRevision,attachments,...payload},{allowFilePath=true}={}){
     this.workspace(id);
     // Name the field at fault: a caller that guesses a field name (say "evidence" for "text") should learn the right one from the error.
     const fields=['text','provenance','sourceRevision','observedAt','status','supersedes'],unknown=Object.keys(payload).filter(k=>!fields.includes(k));
     if(unknown.length)throw new Error('Unknown evidence field '+unknown.join(', ')+'; evidence fields are text, provenance, sourceRevision, observedAt, status and optional supersedes');
     bounded(requestId,'evidence requestId (a retry key, at most 128 bytes)',128);bounded(payload.text,'evidence text (the measurement or correction itself, at most 100,000 bytes)',100000);bounded(payload.provenance,'provenance (how the evidence was obtained, at most 4,000 bytes)',4000);bounded(payload.sourceRevision,'source revision (the commit, version or build measured, at most 256 bytes)',256);
     if(!['observed','reported','hypothesis','stale'].includes(payload.status)||typeof payload.observedAt!=='string'||!Number.isFinite(Date.parse(payload.observedAt)))throw new Error('Evidence needs status (observed, reported, hypothesis or stale) and observedAt (an ISO time)');
-    const parsedAssets=parseAttachments(attachments);
+    const parsedAssets=parseAttachments(attachments,{allowFilePath});
     const storedPayload=parsedAssets.length?{...payload,attachmentHashes:parsedAssets.map(a=>({filename:a.filename,mimeType:a.mimeType,sha256:a.sha256,bytes:a.bytes}))}:payload;
     const hash=digest(storedPayload);
-    return this.transaction(()=>{
-      const old=this.db.prepare('SELECT * FROM evidence WHERE session_id=? AND request_id=?').get(id,requestId);
-      if(old){if(!isDeepStrictEqual(JSON.parse(old.payload),JSON.parse(JSON.stringify(storedPayload))))throw new Error('Evidence request ID conflicts with an existing payload');const existingAssets=this.assets(id,old.uid);return {evidenceId:old.uid,inputRevision:old.input_revision,hash:old.hash,replayed:true,...(existingAssets.length?{assets:existingAssets}:{})};}
-      const packet=this.packet(id);if(expectedInputRevision!==packet.revision)throw new Error('Stale input revision; current is '+packet.revision);
-      const all=this.evidence(id);if(payload.supersedes&&!all.some(e=>e.uid===payload.supersedes))throw new Error('Unknown superseded evidence');
-      if(all.length>=100||all.reduce((n,e)=>n+Buffer.byteLength(JSON.stringify(e.payload)),0)+Buffer.byteLength(JSON.stringify(storedPayload))>250000)throw new Error('Evidence packet capacity reached');
-      const uid='evidence-'+randomUUID(),revision=packet.revision+1,now=iso();
-      this.db.prepare('INSERT INTO evidence(session_id,uid,request_id,payload,hash,input_revision,created_at) VALUES(?,?,?,?,?,?,?)').run(id,uid,requestId,JSON.stringify(storedPayload),hash,revision,now);
-      const savedAssets=[];
-      if(parsedAssets.length){
-        const assetDir=path.join(this.directory,id,'assets');mkdirSync(assetDir,{recursive:true});
-        for(const a of parsedAssets){
-          const assetId='asset-'+randomUUID().replaceAll('-','');
-          const filePath=path.join(assetDir,assetId+'.'+a.ext);
-          writeFileSync(filePath+'.tmp',a.buffer);renameSync(filePath+'.tmp',filePath);
-          this.db.prepare('INSERT INTO evidence_assets(id,session_id,evidence_uid,filename,mime_type,ext,bytes,sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(assetId,id,uid,a.filename,a.mimeType,a.ext,a.bytes,a.sha256,now);
-          savedAssets.push({id:assetId,session_id:id,evidence_uid:uid,filename:a.filename,mime_type:a.mimeType,ext:a.ext,bytes:a.bytes,sha256:a.sha256,created_at:now,url:'/api/runtime/asset/'+encodeURIComponent(id)+'/'+encodeURIComponent(assetId+'.'+a.ext)});
+    const writtenFiles=[];
+    try{
+      return this.transaction(()=>{
+        const old=this.db.prepare('SELECT * FROM evidence WHERE session_id=? AND request_id=?').get(id,requestId);
+        if(old){if(!isDeepStrictEqual(JSON.parse(old.payload),JSON.parse(JSON.stringify(storedPayload))))throw new Error('Evidence request ID conflicts with an existing payload');const existingAssets=this.assets(id,old.uid);return {evidenceId:old.uid,inputRevision:old.input_revision,hash:old.hash,replayed:true,...(existingAssets.length?{assets:existingAssets}:{})};}
+        const packet=this.packet(id);if(expectedInputRevision!==packet.revision)throw new Error('Stale input revision; current is '+packet.revision);
+        const all=this.evidence(id);if(payload.supersedes&&!all.some(e=>e.uid===payload.supersedes))throw new Error('Unknown superseded evidence');
+        if(all.length>=100||all.reduce((n,e)=>n+Buffer.byteLength(JSON.stringify(e.payload)),0)+Buffer.byteLength(JSON.stringify(storedPayload))>250000)throw new Error('Evidence packet capacity reached');
+        const uid='evidence-'+randomUUID(),revision=packet.revision+1,now=iso();
+        this.db.prepare('INSERT INTO evidence(session_id,uid,request_id,payload,hash,input_revision,created_at) VALUES(?,?,?,?,?,?,?)').run(id,uid,requestId,JSON.stringify(storedPayload),hash,revision,now);
+        const savedAssets=[];
+        if(parsedAssets.length){
+          const assetDir=confinedPath(confinedPath(this.directory,id),'assets');mkdirSync(assetDir,{recursive:true});
+          for(const a of parsedAssets){
+            const assetId='asset-'+randomUUID().replaceAll('-','');
+            const filePath=confinedPath(assetDir,assetId+'.'+a.ext);
+            const tmpPath=filePath+'.tmp';
+            writtenFiles.push(tmpPath);
+            writeFileSync(tmpPath,a.buffer);renameSync(tmpPath,filePath);
+            writtenFiles.push(filePath);
+            this.db.prepare('INSERT INTO evidence_assets(id,session_id,evidence_uid,filename,mime_type,ext,bytes,sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(assetId,id,uid,a.filename,a.mimeType,a.ext,a.bytes,a.sha256,now);
+            savedAssets.push({id:assetId,session_id:id,evidence_uid:uid,filename:a.filename,mime_type:a.mimeType,ext:a.ext,bytes:a.bytes,sha256:a.sha256,created_at:now,url:'/api/runtime/asset/'+encodeURIComponent(id)+'/'+encodeURIComponent(assetId+'.'+a.ext)});
+          }
         }
-      }
-      this.makePacket(id);
-      this.indexSearch(id,'evidence',uid,payload.status+' · '+payload.provenance,payload.text+'\n'+payload.provenance,now);
-      this.audit(id,'controller','evidence',{evidenceId:uid,inputRevision:revision,hash,...(savedAssets.length?{assetCount:savedAssets.length}:{})});
-      return {evidenceId:uid,inputRevision:revision,hash,replayed:false,...(savedAssets.length?{assets:savedAssets}:{})};
-    });
+        this.makePacket(id);
+        this.indexSearch(id,'evidence',uid,payload.status+' · '+payload.provenance,payload.text+'\n'+payload.provenance,now);
+        this.audit(id,'controller','evidence',{evidenceId:uid,inputRevision:revision,hash,...(savedAssets.length?{assetCount:savedAssets.length}:{})});
+        return {evidenceId:uid,inputRevision:revision,hash,replayed:false,...(savedAssets.length?{assets:savedAssets}:{})};
+      });
+    }catch(e){
+      for(const f of writtenFiles){try{rmSync(f,{force:true});}catch{}}
+      throw e;
+    }
   }
   reserve(id,config){this.workspace(id);this.packet(id);const json=JSON.stringify(config);const r=this.db.prepare("INSERT INTO runs(session_id,config,state,owner_pid,detail,owner_token,epoch) VALUES(?,?,'starting',?,'{}',?,1) ON CONFLICT DO NOTHING").run(id,json,process.pid,this.instance);if(JSON.stringify(this.run(id).config)!==json)throw new Error('Workspace already has a different immutable run configuration.');return r.changes===1;}
   run(id){const r=this.db.prepare('SELECT * FROM runs WHERE session_id=?').get(id);return r?{...r,config:JSON.parse(r.config),detail:JSON.parse(r.detail)}:null;}
@@ -328,7 +385,8 @@ export class Store {
     const now=iso();
     this.transaction(()=>{
       for(const v of validated){
-        this.db.prepare('INSERT INTO verifications(session_id,revision_sequence,claim_id,verdict,rationale,cited_sources,cited_evidence,claim_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id,revision_sequence,claim_id) DO UPDATE SET verdict=excluded.verdict,rationale=excluded.rationale,cited_sources=excluded.cited_sources,cited_evidence=excluded.cited_evidence,claim_hash=excluded.claim_hash,created_at=excluded.created_at').run(id,revisionSequence,v.claimId,v.verdict,v.rationale,JSON.stringify(v.citedSources),JSON.stringify(v.citedEvidence),v.claimHash,now);
+        this.db.prepare('DELETE FROM verifications WHERE session_id=? AND revision_sequence=? AND claim_id=?').run(id,revisionSequence,v.claimId);
+        this.db.prepare('INSERT INTO verifications(session_id,revision_sequence,claim_id,verdict,rationale,cited_sources,cited_evidence,claim_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(id,revisionSequence,v.claimId,v.verdict,v.rationale,JSON.stringify(v.citedSources),JSON.stringify(v.citedEvidence),v.claimHash,now);
       }
       if(validated.length){
         const summary=Object.fromEntries(VERDICTS.map(k=>[k,validated.filter(v=>v.verdict===k).length]));
@@ -348,9 +406,21 @@ export class Store {
   }
   document(id){
     const w=this.workspace(id),sources=this.sources(id),revisions=this.db.prepare('SELECT * FROM revisions WHERE session_id=? ORDER BY sequence').all(id);if(!sources.length&&!revisions.length)return '';
-    const notes=new Map();for(const [i,r] of revisions.entries()){const list=notes.get(r.through_source)??[];list.push('### Tracker notes · Revision '+(i+1)+'\n\n'+r.markdown+'\n');notes.set(r.through_source,list);}
+    const verByRev=new Map();
+    for(const v of this.verifications(id)){const list=verByRev.get(v.revision_sequence)??[];list.push(v);verByRev.set(v.revision_sequence,list);}
+    const notes=new Map();
+    for(const [i,r] of revisions.entries()){
+      const list=notes.get(r.through_source)??[];
+      const rv=verByRev.get(r.sequence)??[];
+      const verMd=rv.length?'\n#### Claim verifications\n\n'+rv.map(v=>{
+        const refs=[...(v.citedSources??[]).map(s=>'['+s+'](#'+s+')'),...(v.citedEvidence??[]).map(e=>'['+e+'](#'+e+')')];
+        return '- **'+v.claim_id+'** ('+v.verdict+'): '+v.rationale+(refs.length?' — '+refs.join(', '):'');
+      }).join('\n')+'\n':'';
+      list.push('### Tracker notes · Revision '+(i+1)+'\n\n'+r.markdown+'\n'+verMd);
+      notes.set(r.through_source,list);
+    }
     const evidenceMd=this.evidence(id).map(e=>{
-      const imgs=(e.assets??[]).map(a=>'\n!['+a.filename+']('+a.url+')').join('\n');
+      const imgs=(e.assets??[]).map(a=>'\n!['+sanitizeAssetFilename(a.filename,a.id+'.'+a.ext)+']('+a.url+')').join('\n');
       return '<a id="'+e.uid+'"></a>\n### '+e.uid+'\n\n'+e.payload.status+' · '+e.payload.provenance+' · source revision '+e.payload.sourceRevision+' · '+e.payload.observedAt+'\n\n'+e.payload.text+(imgs?'\n'+imgs:'')+'\n';
     }).join('\n');
     return '# Research notebook\n\n## Objective\n\n'+w.goal+'\n\n## Published research\n\n'+sources.map(s=>'<a id="'+s.uid+'"></a>\n### Thinker '+s.thinker+' · Round '+s.round+'\n\n'+s.model+' · '+s.created_at+'\nThread: '+s.thread_id+' · Turn: '+s.turn_id+'\nInput revision: '+s.input_revision+' · Feedback revision: '+s.feedback_revision+'\n\n'+s.text+'\n\n'+(notes.get(s.sequence)??[]).join('\n')).join('\n')+'\n## Evidence record\n\n'+evidenceMd;
@@ -382,7 +452,7 @@ export class Store {
         }
       }
       for(const e of evidence){
-        const imgs=(e.assets??[]).map(a=>'\n!['+a.filename+']('+a.url+')').join('\n');
+        const imgs=(e.assets??[]).map(a=>'\n!['+sanitizeAssetFilename(a.filename,a.id+'.'+a.ext)+']('+a.url+')').join('\n');
         const evMd=e.payload.status+' · '+e.payload.provenance+' · source revision '+e.payload.sourceRevision+' · '+e.payload.observedAt+'\n\n'+e.payload.text+(imgs?'\n'+imgs:'');
         wordCount+=countWords(e.payload.text);
         sections.push({id:e.uid,kind:'evidence',title:'Evidence · '+e.payload.status+' · '+e.payload.provenance,subtitle:e.payload.observedAt,markdown:evMd,hash:digest({id:e.uid,text:evMd,assets:e.assets??[]}),collapsible:true,defaultOpen:true,meta:{status:e.payload.status,provenance:e.payload.provenance,observedAt:e.payload.observedAt,assets:e.assets??[]}});
@@ -392,7 +462,7 @@ export class Store {
     const latestVer=latestRev?(verByRev.get(latestRev.sequence)??[]):[];
     return {revision:revisions.length,sections,wordCount,roundCount:sources.length,feedback:latestRev?.feedback??null,verifications:latestVer,inputRevision:latestRev?.input_revision??0,throughSource:latestRev?.through_source??0,evidence};
   }
-  export(id){const dir=path.join(this.directory,id),file=path.join(dir,'research.md'),head=this.head(id);let error=null;try{mkdirSync(dir,{recursive:true});writeFileSync(file+'.tmp',this.document(id));renameSync(file+'.tmp',file);}catch(e){error=e.message;}this.db.prepare('INSERT INTO exports VALUES(?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET source_head=excluded.source_head,revision_head=excluded.revision_head,input_revision=excluded.input_revision,path=excluded.path,error=excluded.error,updated_at=excluded.updated_at').run(id,this.counts(id).head,head.sequence,this.packet(id).revision,file,error,iso());return {path:file,error};}
+  export(id){const dir=path.join(this.directory,id),file=path.join(dir,'research.md'),head=this.head(id),verSeq=this.db.prepare('SELECT coalesce(max(sequence),0) seq FROM verifications WHERE session_id=?').get(id).seq;let error=null;try{mkdirSync(dir,{recursive:true});writeFileSync(file+'.tmp',this.document(id));renameSync(file+'.tmp',file);}catch(e){error=e.message;}this.db.prepare('INSERT INTO exports(session_id,source_head,revision_head,input_revision,verification_head,path,error,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET source_head=excluded.source_head,revision_head=excluded.revision_head,input_revision=excluded.input_revision,verification_head=excluded.verification_head,path=excluded.path,error=excluded.error,updated_at=excluded.updated_at').run(id,this.counts(id).head,head.sequence,this.packet(id).revision,verSeq,file,error,iso());return {path:file,error};}
   sourcePage(id,after=0,limit=5){this.workspace(id);const rows=this.sources(id,after,pageSize(limit)+1);return {items:rows.slice(0,pageSize(limit)),hasMore:rows.length>pageSize(limit),nextCursor:rows.slice(0,pageSize(limit)).at(-1)?.sequence??after};}
   revisionPage(id,after=0,limit=5){this.workspace(id);const rows=this.db.prepare('SELECT * FROM revisions WHERE session_id=? AND sequence>? ORDER BY sequence LIMIT ?').all(id,after,pageSize(limit)+1).map(r=>({...r,feedback:JSON.parse(r.feedback)}));return {items:rows.slice(0,pageSize(limit)),hasMore:rows.length>pageSize(limit),nextCursor:rows.slice(0,pageSize(limit)).at(-1)?.sequence??after};}
   content(id){this.workspace(id);const r=this.latest(id);return {revision:this.head(id).revision,markdown:this.document(id),feedback:r?.feedback??null,verifications:this.latestVerifications(id),inputRevision:r?.input_revision??0,throughSource:r?.through_source??0,evidence:this.evidence(id)};}
@@ -406,7 +476,7 @@ export class Store {
     const latestFindings=rev?((JSON.parse(this.db.prepare('SELECT feedback FROM revisions WHERE sequence=?').get(rev.sequence)?.feedback||'{}')).findings??[]).length:0;
     const latestVerified=rev?this.db.prepare('SELECT count(*) n FROM verifications WHERE session_id=? AND revision_sequence=?').get(id,rev.sequence).n:0;
     if(r&&!detail.verifier)detail.verifier={status:latestFindings&&latestVerified>=latestFindings?'current':'waiting',verifiedCount:latestVerified,totalCount:latestFindings,error:null};
-    return {id,goal:w.goal,revision:head.revision,contentVersion:head.sequence+':'+packet.revision+':'+count.head+':'+verHead.n+':'+verHead.seq,inputRevision:packet.revision,eventCount:this.db.prepare('SELECT count(*) n FROM audit WHERE session_id=?').get(id).n,events,state:r?.state??'ready',export:{...exp,fresh:Boolean(exp&&!exp.error&&exp.source_head===count.head&&exp.revision_head===head.sequence&&exp.input_revision===packet.revision)},run:r?{...detail,config:r.config,state:r.state,ownerPid:r.owner_pid,epoch:r.epoch,sourceCount:count.n,sourceBytes:count.bytes,recordedThrough:rev?.through_source??0,recordedCount:this.db.prepare('SELECT count(*) n FROM sources WHERE session_id=? AND sequence<=?').get(id,rev?.through_source??0).n,recordedInputRevision:rev?.input_revision??0}:null,launchRequest:null,...(includeDocument?{document:this.document(id)}:{})};
+    return {id,goal:w.goal,revision:head.revision,contentVersion:head.sequence+':'+packet.revision+':'+count.head+':'+verHead.n+':'+verHead.seq,inputRevision:packet.revision,eventCount:this.db.prepare('SELECT count(*) n FROM audit WHERE session_id=?').get(id).n,events,state:r?.state??'ready',export:{...exp,fresh:Boolean(exp&&!exp.error&&exp.source_head===count.head&&exp.revision_head===head.sequence&&exp.input_revision===packet.revision&&(exp.verification_head??0)===verHead.seq)},run:r?{...detail,config:r.config,state:r.state,ownerPid:r.owner_pid,epoch:r.epoch,sourceCount:count.n,sourceBytes:count.bytes,recordedThrough:rev?.through_source??0,recordedCount:this.db.prepare('SELECT count(*) n FROM sources WHERE session_id=? AND sequence<=?').get(id,rev?.through_source??0).n,recordedInputRevision:rev?.input_revision??0}:null,launchRequest:null,...(includeDocument?{document:this.document(id)}:{})};
   }
   recover(){for(const r of this.db.prepare('SELECT * FROM runs').all()){
     if(terminalStates.includes(r.state)||(r.owner_token===this.instance&&r.owner_pid===process.pid))continue;
@@ -417,10 +487,14 @@ export class Store {
   package(id){
     this.packet(id);
     const payload=this.transaction(()=>{
+      const assetDir=confinedPath(confinedPath(this.directory,id),'assets');
       const rawAssets=this.db.prepare('SELECT * FROM evidence_assets WHERE session_id=? ORDER BY rowid').all(id).map(a=>{
-        const filePath=path.join(this.directory,id,'assets',a.id+'.'+a.ext);
-        const dataBase64=existsSync(filePath)?readFileSync(filePath).toString('base64'):null;
-        return {...a,dataBase64};
+        if(!ASSET_ID_RE.test(a.id)||ALLOWED_IMAGE_TYPES[a.mime_type]!==a.ext)throw new Error('Invalid evidence asset metadata: '+a.id);
+        const filePath=confinedPath(assetDir,a.id+'.'+a.ext);
+        if(!existsSync(filePath))throw new Error('Evidence asset file missing: '+a.id);
+        const bytes=readFileSync(filePath);
+        if(bytes.length!==a.bytes||digestBuffer(bytes)!==a.sha256)throw new Error('Evidence asset integrity mismatch: '+a.id);
+        return {...a,dataBase64:bytes.toString('base64')};
       });
       return {schemaVersion:1,workspace:this.workspace(id),run:this.run(id),sources:this.sources(id),revisions:this.db.prepare('SELECT * FROM revisions WHERE session_id=? ORDER BY sequence').all(id),evidence:this.db.prepare('SELECT * FROM evidence WHERE session_id=? ORDER BY sequence').all(id),packets:this.db.prepare('SELECT * FROM packets WHERE session_id=? ORDER BY revision').all(id),verifications:this.db.prepare('SELECT * FROM verifications WHERE session_id=? ORDER BY sequence').all(id),assets:rawAssets,audit:this.db.prepare('SELECT * FROM audit WHERE session_id=? ORDER BY sequence').all(id),markdown:this.document(id)};
     });
@@ -437,51 +511,95 @@ export class Store {
       const revSeqs=new Set(p.revisions.map(r=>r.sequence));
       for(const v of p.verifications){if(!VERDICTS.includes(v.verdict)||!revSeqs.has(v.revision_sequence))throw new Error('Invalid package verification record');}
     }
-    if(Array.isArray(p.assets)){
-      for(const a of p.assets){
-        if(!evidenceIds.has(a.evidence_uid))throw new Error('Unresolved package asset evidence');
-        if(typeof a.dataBase64==='string'){const buf=Buffer.from(a.dataBase64,'base64');if(digestBuffer(buf)!==a.sha256)throw new Error('Asset hash mismatch: '+a.id);}
+    if(p.assets!==undefined&&!Array.isArray(p.assets))throw new Error('Invalid package assets');
+    const assetsList=p.assets??[],seenAssetIds=new Set(),assetsByEvidence=new Map();
+    for(const a of assetsList){
+      if(!a||typeof a!=='object')throw new Error('Invalid package asset entry');
+      if(typeof a.id!=='string'||!ASSET_ID_RE.test(a.id))throw new Error('Invalid package asset id');
+      if(seenAssetIds.has(a.id))throw new Error('Duplicate package asset id: '+a.id);
+      seenAssetIds.add(a.id);
+      if(!evidenceIds.has(a.evidence_uid))throw new Error('Unresolved package asset evidence');
+      if(typeof a.mime_type!=='string'||!Object.hasOwn(ALLOWED_IMAGE_TYPES,a.mime_type)||a.ext!==ALLOWED_IMAGE_TYPES[a.mime_type])throw new Error('Invalid package asset type or extension: '+a.id);
+      const buf=decodeImageBase64(a.dataBase64,{allowDataUrl:false});
+      if(!validateImageBuffer(buf,a.mime_type))throw new Error('Package asset bytes do not match declared type: '+a.id);
+      if(!Number.isInteger(a.bytes)||buf.length!==a.bytes)throw new Error('Package asset byte length mismatch: '+a.id);
+      if(typeof a.sha256!=='string'||digestBuffer(buf)!==a.sha256)throw new Error('Asset hash mismatch: '+a.id);
+      const list=assetsByEvidence.get(a.evidence_uid)??[];list.push(a);assetsByEvidence.set(a.evidence_uid,list);
+    }
+    for(const e of p.evidence){
+      const ep=JSON.parse(e.payload);
+      const expected=Array.isArray(ep.attachmentHashes)?ep.attachmentHashes:[];
+      const actual=assetsByEvidence.get(e.uid)??[];
+      if(actual.length!==expected.length)throw new Error('Package asset hash chain mismatch for evidence: '+e.uid);
+      for(let i=0;i<expected.length;i++){
+        const act=actual[i],exp=expected[i];
+        if(act.sha256!==exp.sha256||act.bytes!==exp.bytes||act.mime_type!==exp.mimeType||act.filename!==exp.filename)throw new Error('Package asset hash chain mismatch for evidence: '+e.uid);
       }
     }
-    return {valid:true,hash:digest(bundle),sources:p.sources.length,revisions:p.revisions.length,verifications:(p.verifications??[]).length,assets:(p.assets??[]).length};
+    for(const packet of p.packets){
+      const pd=JSON.parse(packet.data);
+      for(const pe of pd.evidence??[]){
+        const actual=assetsByEvidence.get(pe.id)??[];
+        const expectedHashes=Array.isArray(pe.assetHashes)?pe.assetHashes:[];
+        const actualHashes=actual.map(a=>a.sha256);
+        if(expectedHashes.length!==actualHashes.length||expectedHashes.some((h,i)=>h!==actualHashes[i]))throw new Error('Package packet assetHashes mismatch for evidence: '+pe.id);
+      }
+    }
+    return {valid:true,hash:digest(bundle),sources:p.sources.length,revisions:p.revisions.length,verifications:(p.verifications??[]).length,assets:assetsList.length};
   }
   restore(bundle,requestId){
     const verified=Store.verifyPackage(bundle);bounded(requestId,'restore requestId',128);const old=this.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);if(old){if(this.run(old.id)?.detail?.packageHash!==verified.hash)throw new Error('Restore request ID conflict');return {id:old.id,replayed:true,...verified};}
     const id=randomUUID(),p=bundle.payload;
-    this.transaction(()=>{
-      const now=iso();
-      this.db.prepare('INSERT INTO workspaces VALUES(?,?,?,?,?)').run(id,requestId,p.workspace.goal,p.workspace.context,now);
-      this.indexSearch(id,'objective',id,'Objective',p.workspace.goal+(p.workspace.context?'\n'+p.workspace.context:''),now);
-      for(const packet of p.packets)this.db.prepare('INSERT INTO packets VALUES(?,?,?,?,?)').run(id,packet.revision,packet.data,packet.hash,packet.created_at);
-      for(const e of p.evidence){
-        this.db.prepare('INSERT INTO evidence(session_id,uid,request_id,payload,hash,input_revision,created_at) VALUES(?,?,?,?,?,?,?)').run(id,e.uid,e.request_id,e.payload,e.hash,e.input_revision,e.created_at);
-        const ep=JSON.parse(e.payload||'{}');
-        this.indexSearch(id,'evidence',e.uid,(ep.status||'')+' · '+(ep.provenance||''),(ep.text||'')+'\n'+(ep.provenance||''),e.created_at);
-      }
-      if(Array.isArray(p.assets)&&p.assets.length){
-        const assetDir=path.join(this.directory,id,'assets');mkdirSync(assetDir,{recursive:true});
-        for(const a of p.assets){
-          if(typeof a.dataBase64==='string'){const fp=path.join(assetDir,a.id+'.'+a.ext);writeFileSync(fp+'.tmp',Buffer.from(a.dataBase64,'base64'));renameSync(fp+'.tmp',fp);}
-          this.db.prepare('INSERT INTO evidence_assets(id,session_id,evidence_uid,filename,mime_type,ext,bytes,sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(a.id,id,a.evidence_uid,a.filename,a.mime_type,a.ext,a.bytes,a.sha256,a.created_at);
+    const writtenFiles=[];let createdSessionDir=null;
+    try{
+      this.transaction(()=>{
+        const now=iso();
+        this.db.prepare('INSERT INTO workspaces VALUES(?,?,?,?,?)').run(id,requestId,p.workspace.goal,p.workspace.context,now);
+        this.indexSearch(id,'objective',id,'Objective',p.workspace.goal+(p.workspace.context?'\n'+p.workspace.context:''),now);
+        for(const packet of p.packets)this.db.prepare('INSERT INTO packets VALUES(?,?,?,?,?)').run(id,packet.revision,packet.data,packet.hash,packet.created_at);
+        for(const e of p.evidence){
+          this.db.prepare('INSERT INTO evidence(session_id,uid,request_id,payload,hash,input_revision,created_at) VALUES(?,?,?,?,?,?,?)').run(id,e.uid,e.request_id,e.payload,e.hash,e.input_revision,e.created_at);
+          const ep=JSON.parse(e.payload||'{}');
+          this.indexSearch(id,'evidence',e.uid,(ep.status||'')+' · '+(ep.provenance||''),(ep.text||'')+'\n'+(ep.provenance||''),e.created_at);
         }
-      }
-      const map=new Map();for(const s of p.sources){const r=this.db.prepare('INSERT INTO sources(session_id,event_id,thinker,round,thread_id,turn_id,model,text,created_at,uid,input_revision,feedback_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.event_id,s.thinker,s.round,s.thread_id,s.turn_id,s.model,s.text,s.created_at,s.uid,s.input_revision,s.feedback_revision);map.set(s.sequence,Number(r.lastInsertRowid));this.indexSearch(id,'round',s.uid,'Thinker '+s.thinker+' · Round '+s.round,s.text,s.created_at);}
-      const revMap=new Map();
-      for(const [ri,r] of p.revisions.entries()){
-        const ins=this.db.prepare('INSERT INTO revisions(session_id,through_source,markdown,created_at,input_revision,feedback) VALUES(?,?,?,?,?,?)').run(id,map.get(r.through_source),r.markdown,r.created_at,r.input_revision,r.feedback);
-        const newSeq=Number(ins.lastInsertRowid);revMap.set(r.sequence,newSeq);
-        const fb=JSON.parse(r.feedback||'{}'),extra=(fb.findings??[]).map(f=>f.summary).join('\n');
-        this.indexSearch(id,'note','revision-'+newSeq,'Tracker notes · Revision '+(ri+1),r.markdown+(extra?'\n'+extra:''),r.created_at);
-      }
-      if(Array.isArray(p.verifications)){
-        for(const v of p.verifications){
-          const newRevSeq=revMap.get(v.revision_sequence);
-          if(newRevSeq)this.db.prepare('INSERT INTO verifications(session_id,revision_sequence,claim_id,verdict,rationale,cited_sources,cited_evidence,claim_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(id,newRevSeq,v.claim_id,v.verdict,v.rationale,v.cited_sources,v.cited_evidence,v.claim_hash,v.created_at);
+        if(Array.isArray(p.assets)&&p.assets.length){
+          const sessionDir=confinedPath(this.directory,id);
+          const assetDir=confinedPath(sessionDir,'assets');
+          mkdirSync(assetDir,{recursive:true});
+          createdSessionDir=sessionDir;
+          for(const a of p.assets){
+            const fp=confinedPath(assetDir,a.id+'.'+a.ext);
+            const tmp=fp+'.tmp';
+            const buf=decodeImageBase64(a.dataBase64,{allowDataUrl:false});
+            writtenFiles.push(tmp);
+            writeFileSync(tmp,buf);renameSync(tmp,fp);
+            writtenFiles.push(fp);
+            this.db.prepare('INSERT INTO evidence_assets(id,session_id,evidence_uid,filename,mime_type,ext,bytes,sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(a.id,id,a.evidence_uid,a.filename,a.mime_type,a.ext,a.bytes,a.sha256,a.created_at);
+          }
         }
-      }
-      for(const a of p.audit)this.db.prepare('INSERT INTO audit(session_id,role,type,data,created_at) VALUES(?,?,?,?,?)').run(id,a.role,a.type,a.data,a.created_at);
-      this.db.prepare("INSERT INTO runs(session_id,config,state,owner_pid,detail,owner_token,epoch) VALUES(?,?,'restored',?,?,?,1)").run(id,JSON.stringify(p.run?.config??{}),process.pid,JSON.stringify({originalSessionId:p.workspace.id,packageHash:verified.hash,archivedRun:p.run?.detail,termination:{status:'confirmed',basis:'offline restoration; no inference admitted'}}),this.instance);this.audit(id,'controller','restored',{packageHash:verified.hash});
-    });this.export(id);return {id,replayed:false,...verified};
+        const map=new Map();for(const s of p.sources){const r=this.db.prepare('INSERT INTO sources(session_id,event_id,thinker,round,thread_id,turn_id,model,text,created_at,uid,input_revision,feedback_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.event_id,s.thinker,s.round,s.thread_id,s.turn_id,s.model,s.text,s.created_at,s.uid,s.input_revision,s.feedback_revision);map.set(s.sequence,Number(r.lastInsertRowid));this.indexSearch(id,'round',s.uid,'Thinker '+s.thinker+' · Round '+s.round,s.text,s.created_at);}
+        const revMap=new Map();
+        for(const [ri,r] of p.revisions.entries()){
+          const ins=this.db.prepare('INSERT INTO revisions(session_id,through_source,markdown,created_at,input_revision,feedback) VALUES(?,?,?,?,?,?)').run(id,map.get(r.through_source),r.markdown,r.created_at,r.input_revision,r.feedback);
+          const newSeq=Number(ins.lastInsertRowid);revMap.set(r.sequence,newSeq);
+          const fb=JSON.parse(r.feedback||'{}'),extra=(fb.findings??[]).map(f=>f.summary).join('\n');
+          this.indexSearch(id,'note','revision-'+newSeq,'Tracker notes · Revision '+(ri+1),r.markdown+(extra?'\n'+extra:''),r.created_at);
+        }
+        if(Array.isArray(p.verifications)){
+          for(const v of p.verifications){
+            const newRevSeq=revMap.get(v.revision_sequence);
+            if(newRevSeq)this.db.prepare('INSERT INTO verifications(session_id,revision_sequence,claim_id,verdict,rationale,cited_sources,cited_evidence,claim_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(id,newRevSeq,v.claim_id,v.verdict,v.rationale,v.cited_sources,v.cited_evidence,v.claim_hash,v.created_at);
+          }
+        }
+        for(const a of p.audit)this.db.prepare('INSERT INTO audit(session_id,role,type,data,created_at) VALUES(?,?,?,?,?)').run(id,a.role,a.type,a.data,a.created_at);
+        this.db.prepare("INSERT INTO runs(session_id,config,state,owner_pid,detail,owner_token,epoch) VALUES(?,?,'restored',?,?,?,1)").run(id,JSON.stringify(p.run?.config??{}),process.pid,JSON.stringify({originalSessionId:p.workspace.id,packageHash:verified.hash,archivedRun:p.run?.detail,termination:{status:'confirmed',basis:'offline restoration; no inference admitted'}}),this.instance);this.audit(id,'controller','restored',{packageHash:verified.hash});
+      });
+    }catch(e){
+      for(const f of writtenFiles){try{rmSync(f,{force:true});}catch{}}
+      if(createdSessionDir){try{rmSync(createdSessionDir,{recursive:true,force:true});}catch{}}
+      throw e;
+    }
+    this.export(id);return {id,replayed:false,...verified};
   }
   close(){this.db.close();}
 }

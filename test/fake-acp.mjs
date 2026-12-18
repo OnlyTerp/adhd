@@ -2,6 +2,7 @@
 // The scenario is chosen by a [keyword] in each prompt. Each session keeps the
 // prompts it received so [echo] can show the history the agent holds.
 import {StringDecoder} from 'node:string_decoder';
+import {existsSync,writeFileSync} from 'node:fs';
 const arg = n => { const i = process.argv.indexOf(n); return i >= 0 ? process.argv[i + 1] : undefined; };
 const model = arg('--model');
 const out = o => process.stdout.write(JSON.stringify({jsonrpc: '2.0', ...o}) + '\n');
@@ -23,6 +24,17 @@ function prompt(id, params) {
   const kw = (text.match(/\[(\w+)\]/) || [])[1] || 'normal';
   const sid = params.sessionId;
   if (kw === 'die') { chunk(sid, 'about to die'); setTimeout(() => process.exit(3), 5); return; }
+  if (text.includes('"markdown"') && process.env.FAKE_ACP_CRASH_ONCE && !existsSync(process.env.FAKE_ACP_CRASH_ONCE)) {
+    writeFileSync(process.env.FAKE_ACP_CRASH_ONCE, '1');
+    chunk(sid, 'tracker crashing');
+    setTimeout(() => process.exit(Number(process.env.FAKE_ACP_CRASH_CODE || 137)), 5);
+    return;
+  }
+  if (text.includes('"markdown"') && text.includes('Reply with only one JSON object matching this JSON Schema')) {
+    chunk(sid, JSON.stringify({markdown: '## ACP Note\n\nOrganized by ACP.', feedback: {findings: [], questions: [], nextDirections: []}}));
+    end('end_turn', {usage});
+    return;
+  }
   if (kw === 'tool') { update(sid, {sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Read file', kind: 'read', status: 'pending'}); return; }
   if (kw === 'perm') { out({id: nextReq++, method: 'session/request_permission', params: {sessionId: sid, toolCall: {toolCallId: 't2'}, options: [{optionId: 'allow', kind: 'allow_once', name: 'Allow'}]}}); return; }
   if (kw === 'fsread') { out({id: nextReq++, method: 'fs/read_text_file', params: {sessionId: sid, path: 'x.txt'}}); return; }

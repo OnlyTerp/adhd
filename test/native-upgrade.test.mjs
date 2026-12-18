@@ -373,10 +373,105 @@ test('an idle thinker takes no turn until evidence arrives',async t=>{
   s.runtime.evidence(s.id,observation());const third=await s.turn(false,2);assert.match(text(third),/Measured Unicode/);assert.equal(s.runtime.status(s.id).run.allIdle,false);await s.runtime.control(s.id,'stop');
 });
 test('recording idle rounds does not wake idle thinkers',async t=>{
-  const s=setup(t);s.runtime.start(s.id,twoThinkers);s.publish(s.hosts[0],await s.turn(false));s.publish(s.hosts[0],await s.turn(false,1));
+  const s=setup(t);s.runtime.start(s.id,twoThinkers);
+  const r1a=await s.turn(false),r1b=await s.turn(false,1);
+  await s.runtime.control(s.id,'pause');
+  s.publish(s.hosts[0],r1a);s.publish(s.hosts[0],r1b);
+  await s.until(()=>s.runtime.status(s.id).state==='paused');
+  await recordAll(s);
+  await s.runtime.control(s.id,'resume');
   s.publish(s.hosts[0],await s.turn(false,2),'idle','Waiting for reviews.');s.publish(s.hosts[0],await s.turn(false,3),'idle','Waiting for reviews.');
   await recordAll(s);for(let n=0;n<30;n++)await tick();
   assert.equal(thinkerTurns(s).length,4);assert.equal(s.runtime.status(s.id).run.allIdle,true);await s.runtime.control(s.id,'stop');
+});
+test('overlapping peer work published before a thinker finishes idle wakes it once recorded',async t=>{
+  const s=setup(t);s.runtime.start(s.id,twoThinkers);
+  const t1=await s.turn(false,0),t2=await s.turn(false,1);
+  // Thinker 2 publishes substantive round 1 (sequence 1) BEFORE Thinker 1 finishes round 1 as idle (sequence 2).
+  s.publish(s.hosts[0],t2,'continue','Peer breakthrough from Thinker 2.');
+  await s.until(()=>s.store.sources(s.id).length===1);
+  s.publish(s.hosts[0],t1,'idle','Waiting for peer findings.');
+  await s.until(()=>s.store.sources(s.id).length===2);
+  // Thinker 2 goes idle on round 2 while tracker has not yet recorded round 1.
+  const t2r2=await s.until(()=>thinkerTurns(s).find(x=>x.p.threadId===t2.p.threadId&&x!==t2));
+  s.publish(s.hosts[0],t2r2,'idle','Waiting for feedback.');
+  await s.until(()=>s.store.sources(s.id).length===3);
+  await recordAll(s);
+  // Thinker 1 must wake for round 2 because sequence 1 > its pre-turn seenThroughSource (0).
+  const t1r2=await s.until(()=>thinkerTurns(s).find(x=>x.p.threadId===t1.p.threadId&&x!==t1));
+  assert.ok(t1r2,'Thinker 1 must wake for overlapping peer work');
+  assert.equal(s.runtime.status(s.id).run.allIdle,false);
+  await s.runtime.control(s.id,'stop');
+});
+test('already-recorded peer work short-circuits settleClaim without false all_idle',async t=>{
+  const s=setup(t);s.runtime.start(s.id,twoThinkers);
+  const t1=await s.turn(false,0),t2=await s.turn(false,1);
+  // Thinker 2 publishes and tracker records BEFORE Thinker 1 finishes its idle round 1.
+  s.publish(s.hosts[0],t2,'continue','Early peer finding.');
+  await s.until(()=>s.store.sources(s.id).length===1);
+  await recordAll(s);
+  // Thinker 1 now finishes round 1 as idle: peer work is already recorded in latest.through_source.
+  s.publish(s.hosts[0],t1,'idle','Nothing to add yet.');
+  const t1r2=await s.until(()=>thinkerTurns(s).find(x=>x.p.threadId===t1.p.threadId&&x!==t1));
+  assert.ok(t1r2,'Thinker 1 launches round 2 immediately');
+  assert.equal(audits(s,'all_idle').length,0,'must not emit false all_idle');
+  assert.equal(audits(s,'idle').filter(a=>a.thinker===1).length,0,'must not enter idle wait when unseen peer work is recorded');
+  await s.runtime.control(s.id,'stop');
+});
+test('recording a thinker\'s own non-idle round never wakes that same thinker from idle',async t=>{
+  const s=setup(t);s.runtime.start(s.id,{...cfg,maxRounds:10});
+  const r1=await s.turn(false,0);
+  s.publish(s.hosts[0],r1,'continue','Self round 1.');
+  const r2=await s.turn(false,1);
+  s.publish(s.hosts[0],r2,'idle','Waiting for external evidence.');
+  await recordAll(s);
+  for(let n=0;n<30;n++)await tick();
+  assert.equal(thinkerTurns(s).length,2,'self non-idle round must not wake same thinker');
+  assert.equal(s.runtime.status(s.id).run.allIdle,true);
+  await s.runtime.control(s.id,'stop');
+});
+test('in-flight tracker timeout without turn/completed sets uncertain and blocks recover_recording',async t=>{
+  const dir=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'loop-uncertain-'));
+  const store=new Store(dir);
+  let rejectTrackerReq=null;
+  class TimeoutHost extends EventEmitter{
+    constructor(){super();this.threads=[];this.turns=[];this.closed=false;}
+    async initialize(){this.account={type:'chatgpt'};}
+    validate(){}
+    async thread(choice){const a={threadId:'t-'+this.threads.length,model:choice.modelId,modelProvider:'openai',serviceTier:choice.speedId,reasoningEffort:'max'};this.threads.push(a);return a;}
+    async request(method,p){
+      if(method==='turn/interrupt')return {};
+      const turn={id:'turn-'+this.turns.length,p,tracker:p.model==='gpt-6.1-terra',done:false};
+      this.turns.push(turn);
+      if(turn.tracker){
+        return new Promise((_res,rej)=>{rejectTrackerReq=rej;});
+      }
+      return {turn:{id:turn.id,status:'inProgress'}};
+    }
+    complete(turn,text){
+      turn.done=true;
+      this.emit('notification',{method:'item/completed',params:{threadId:turn.p.threadId,turnId:turn.id,item:{type:'agentMessage',id:turn.id,text,phase:'final_answer'}}});
+      this.emit('notification',{method:'turn/completed',params:{threadId:turn.p.threadId,turn:{id:turn.id,status:'completed'}}});
+    }
+    async close(){this.closed=true;return {confirmed:true};}
+  }
+  let host;
+  const runtime=new Runtime(store,{clientFactory:()=>{host=new TimeoutHost();return host;}});
+  const id=store.prepare({goal:'Check uncertain timeout',context:'ctx',requestId:'uncertain-1'});
+  t.after(async()=>{await runtime.close();store.close();rmSync(dir,{recursive:true,force:true});});
+  runtime.start(id,{...cfg,maxRounds:2});
+  for(let n=0;n<100&&!host?.turns.length;n++)await tick();
+  host.complete(host.turns[0],'Round 1\n<!-- loop:continue -->');
+  for(let n=0;n<100&&!rejectTrackerReq;n++)await tick();
+  assert.ok(rejectTrackerReq,'tracker request started');
+  // Simulate an in-flight RPC timeout with NO turn/completed notification and NO threadClosed tag.
+  rejectTrackerReq(new Error('Request timed out'));
+  for(let n=0;n<100&&runtime.status(id).run.recorder.status!=='blocked';n++)await tick();
+  const st=runtime.status(id);
+  assert.equal(st.run.recorder.status,'blocked');
+  assert.equal(st.run.recorder.uncertain,true);
+  await assert.rejects(runtime.control(id,'recover_recording'),/Recorder outcome is unresolved/);
+  await runtime.control(id,'stop');
 });
 test('another thinker\'s new work wakes an idle thinker once the tracker has recorded it',async t=>{
   const s=setup(t);s.runtime.start(s.id,twoThinkers);s.publish(s.hosts[0],await s.turn(false));s.publish(s.hosts[0],await s.turn(false,1));

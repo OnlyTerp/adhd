@@ -10,9 +10,15 @@ const store=new Store(process.env.GOAL_LOOP_DATA||defaultDataDir()),runtime=new 
 const send=m=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...m})+'\n');
 const rl=createInterface({input:process.stdin,crlfDelay:Infinity}),requests=new Set();
 let closing=false;
+const DEFAULT_LINE_LIMIT=600000;
+const EVIDENCE_LINE_LIMIT=30*1024*1024;
 async function handle(line){
   let m;try{
-    if(Buffer.byteLength(line)>600000)throw new Error('Request too large');m=JSON.parse(line);if(m.id===undefined)return;
+    const lineBytes=Buffer.byteLength(line);
+    if(lineBytes>EVIDENCE_LINE_LIMIT)throw new Error('Request too large');
+    if(lineBytes>DEFAULT_LINE_LIMIT&&!line.includes('"goal_loop_evidence"'))throw new Error('Request too large');
+    m=JSON.parse(line);if(m.id===undefined)return;
+    if(lineBytes>DEFAULT_LINE_LIMIT&&(m.method!=='tools/call'||m.params?.name!=='goal_loop_evidence'))throw new Error('Request too large');
     let result;
     if(m.method==='initialize')result={protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'goal-loop-studio-native',version:'0.3.0'}};
     else if(m.method==='ping')result={};

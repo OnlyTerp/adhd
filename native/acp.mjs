@@ -92,7 +92,7 @@ class AcpThread {
     this.proc.once('close', (code, signal) => this.dead(new Error(`ACP agent ${host.profile.id} exited (${code ?? signal})${this.stderr ? ': ' + lastLine(this.stderr) : ''}`)));
   }
 
-  write(msg) { if (this.closed) throw new Error('ACP thread is closed'); this.proc.stdin.write(JSON.stringify({jsonrpc: '2.0', ...msg}) + '\n'); }
+  write(msg) { if (this.closed) { const e = new Error('ACP thread is closed'); e.threadClosed = true; e.turnEnded = true; throw e; } this.proc.stdin.write(JSON.stringify({jsonrpc: '2.0', ...msg}) + '\n'); }
   call(method, params, timeout = 0) {
     return new Promise((resolve, reject) => {
       const id = this.nextId++; let timer = null;
@@ -121,7 +121,7 @@ class AcpThread {
   }
 
   start(text, outputSchema) {
-    if (this.closed) throw new Error('ACP thread is closed');
+    if (this.closed) { const e = new Error('ACP thread is closed'); e.threadClosed = true; e.turnEnded = true; throw e; }
     if (this.turn) throw new Error('Concurrent turn on one ACP thread');
     if ((outputSchema ? JSON.stringify(outputSchema) : null) !== this.schema) throw new Error('An ACP thread fixes its output schema when admitted');
     const id = randomUUID();
@@ -210,7 +210,7 @@ class AcpThread {
     for (const p of this.pending.values()) p.reject(error);
     this.pending.clear();
     const t = this.turn; this.turn = null;
-    if (t && !this.released && !this.host.closing) this.notify(t.id, 'turn/completed', {turn: {id: t.id, status: 'failed', error: {message: error.message}}});
+    if (t && !this.released && !this.host.closing) this.notify(t.id, 'turn/completed', {turn: {id: t.id, status: 'failed', threadClosed: true, error: {message: error.message}}});
     if (!this.exited()) killTree(this.proc);
   }
   exited() { return this.proc.exitCode !== null || this.proc.signalCode !== null; }
