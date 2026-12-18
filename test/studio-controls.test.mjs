@@ -831,6 +831,17 @@ test('144befca (Devin Review): OpenAI high-only effort synthesizes cleanly throu
   });
   try {
     assert.equal(nbHigh.d.document.getElementById('start').disabled, false, 'local high-only model enables Start research');
+    // Negative control (Devin Review): badInput on optional number input (e.g. '1e') must disable Start rather than submitting without a budget
+    const optBudget = nbHigh.d.document.getElementById('native-max-tokens');
+    optBudget.value = '';
+    optBudget.validity = {badInput: true};
+    optBudget.oninput();
+    assert.equal(nbHigh.d.document.getElementById('start').disabled, true, 'badInput token budget must disable Start research even when budget is optional');
+    assert.match(nbHigh.d.document.getElementById('native-tokens-note').textContent, /at least 10,000/);
+    optBudget.validity = {badInput: false};
+    optBudget.oninput();
+    assert.equal(nbHigh.d.document.getElementById('start').disabled, false);
+
     nbHigh.d.document.getElementById('native-rounds').value = '1';
     nbHigh.d.document.getElementById('native-minutes').value = '1';
     await nbHigh.d.document.getElementById('start').onclick();

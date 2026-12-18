@@ -281,14 +281,25 @@ test('discoverCommand and AcpHost.initialize fail closed when executable is miss
   // 3. Valid GOAL_LOOP_DEVIN_EXE override -> resolves cleanly
   assert.equal(discoverCommand('devin', {PATH: '', GOAL_LOOP_DEVIN_EXE: process.execPath}), process.execPath);
 
-  // 4. Executable present on custom PATH -> resolves cleanly
-  const binDir = mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP || tmpdir(), 'acp-bin-'));
-  t.after(() => rmSync(binDir, {recursive: true, force: true}));
+  // 4. Executable present on custom PATH -> resolves cleanly (including relative PATH & relative override against child cwd!)
+  const workDir = mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP || tmpdir(), 'acp-cwd-rel-'));
+  const binDir = path.join(workDir, 'bin');
+  mkdirSync(binDir, {recursive: true});
+  t.after(() => rmSync(workDir, {recursive: true, force: true}));
   const binName = process.platform === 'win32' ? 'fakeacpcli.exe' : 'fakeacpcli';
   const binPath = path.join(binDir, binName);
   writeFileSync(binPath, '#!/bin/sh\nexit 0\n');
   if (process.platform !== 'win32') chmodSync(binPath, 0o755);
   assert.equal(discoverCommand('fakeacpcli', {PATH: binDir}), binPath);
+  assert.equal(discoverCommand('fakeacpcli', {PATH: 'bin'}, workDir), binPath, 'relative PATH entry must resolve against launch cwd');
+  assert.equal(discoverCommand('fakeacpcli', {PATH: '', GOAL_LOOP_FAKEACPCLI_EXE: './bin/' + binName}, workDir), binPath, 'relative override must resolve against launch cwd');
+  const devinBinName = process.platform === 'win32' ? 'devin.exe' : 'devin';
+  const devinBinPath = path.join(binDir, devinBinName);
+  writeFileSync(devinBinPath, '#!/bin/sh\nexit 0\n');
+  if (process.platform !== 'win32') chmodSync(devinBinPath, 0o755);
+  const relHost = await new AcpHost({profile: 'devin', cwd: workDir, env: {PATH: 'bin'}}).initialize();
+  assert.equal(relHost.command.exe, devinBinPath, 'AcpHost.initialize must resolve relative PATH entries against its launch cwd');
+  await relHost.close();
 
   // 5. HostRouter catalog hides uninstalled devin and defaults to configured OpenAI endpoint instead
   const down = () => ({on() {}, async initialize() { throw new Error('not installed'); }, async close() { return {confirmed: true}; }});

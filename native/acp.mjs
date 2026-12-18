@@ -47,13 +47,14 @@ function isExecutableFile(p) {
   }
 }
 
-function findOnPath(command, env) {
+function findOnPath(command, env, cwd = process.cwd()) {
   const pathVal = env.PATH ?? (process.platform === 'win32' ? env.Path : undefined) ?? '';
   const dirs = pathVal.split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
+    const resolvedDir = path.resolve(cwd, dir);
     const candidates = process.platform === 'win32'
-      ? (/\.exe$/i.test(command) ? [path.join(dir, command)] : [path.join(dir, command + '.exe')])
-      : [path.join(dir, command)];
+      ? (/\.exe$/i.test(command) ? [path.join(resolvedDir, command)] : [path.join(resolvedDir, command + '.exe')])
+      : [path.join(resolvedDir, command)];
     for (const candidate of candidates) {
       if (isExecutableFile(candidate)) return candidate;
     }
@@ -62,25 +63,27 @@ function findOnPath(command, env) {
 }
 
 // Resolve a profile command to an executable spawnable with shell:false.
-export function discoverCommand(command, env = process.env) {
+export function discoverCommand(command, env = process.env, cwd = process.cwd()) {
+  const baseCwd = cwd || process.cwd();
   const overrideVar = `GOAL_LOOP_${command.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_EXE`;
   const override = env[overrideVar];
   if (override) {
     if (override.includes('/') || override.includes('\\')) {
-      if (isExecutableFile(override)) return override;
+      const resolved = path.resolve(baseCwd, override);
+      if (isExecutableFile(resolved)) return resolved;
       throw new Error(`${overrideVar} points to a missing or non-executable file: ${override}`);
     }
-    const foundOverride = findOnPath(override, env);
+    const foundOverride = findOnPath(override, env, baseCwd);
     if (foundOverride) return foundOverride;
     throw new Error(`${overrideVar} command not found on PATH: ${override}`);
   }
-  const onPath = findOnPath(command, env);
+  const onPath = findOnPath(command, env, baseCwd);
   if (onPath) return onPath;
   if (process.platform === 'win32' && (env.PATH ?? env.Path)) {
-    const found = spawnSync('where.exe', [command], {encoding: 'utf8', windowsHide: true, timeout: 4000, env});
+    const found = spawnSync('where.exe', [command], {encoding: 'utf8', windowsHide: true, timeout: 4000, env, cwd: baseCwd});
     const lines = (found.stdout || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
     const exe = lines.find(l => /\.exe$/i.test(l) && existsSync(l));
-    if (exe) return exe;
+    if (exe) return path.resolve(baseCwd, exe);
     throw new Error(`Install the ${command} CLI (no ${command}.exe on PATH) or set ${overrideVar}.`);
   }
   throw new Error(`Install the ${command} CLI (not found on PATH) or set ${overrideVar}.`);
@@ -295,7 +298,7 @@ export class AcpHost extends EventEmitter {
   }
   async initialize() {
     const o = this.override;
-    this.command = o?.command ? {exe: o.command, prefix: o.args ?? []} : {exe: discoverCommand(this.profile.command, this.env), prefix: []};
+    this.command = o?.command ? {exe: o.command, prefix: o.args ?? []} : {exe: discoverCommand(this.profile.command, this.env, this.cwd ?? process.cwd()), prefix: []};
     this.account = {type: `acp:${this.profile.id}`, label: this.profile.label};
     return this;
   }

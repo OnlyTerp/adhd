@@ -72,6 +72,7 @@ function selectedUsesPerToken(){
 }
 function parseMaxTokens(){
   const el=$('native-max-tokens');
+  if(el?.validity?.badInput)return NaN;
   const raw=String(el?.value??'').trim();
   if(!raw)return null;
   const n=Number(raw);
