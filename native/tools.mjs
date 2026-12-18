@@ -1,17 +1,48 @@
 import path from 'node:path';
-import {readFileSync,statSync} from 'node:fs';
+import {closeSync,constants as fsConstants,fstatSync,openSync,readSync,statSync} from 'node:fs';
+import {configuration as validateConfiguration} from './runtime.mjs';
 // goal/context may come from files so a large seed fits one tool call. Files are read here, before the
 // store sees the request, so a retry with the same requestId and unchanged files is still idempotent.
 const SEED_LIMITS={goal:20000,context:500000};
-export function readSeed(a){
+function readBoundedRegularFile(file,name,limit){
+  let stats;try{stats=statSync(file);}catch(e){throw new Error(name+' could not be read ('+(e.code??e.message)+').');}
+  if(!stats.isFile())throw new Error(name+' must be a regular file.');
+  const maxRead=limit+3;
+  if(stats.size>maxRead)throw new Error(name+' is '+stats.size+' bytes; the limit is '+limit+'.');
+  let fd;
+  try{
+    const flags=fsConstants.O_RDONLY|(process.platform!=='win32'&&fsConstants.O_NONBLOCK?fsConstants.O_NONBLOCK:0);
+    fd=openSync(file,flags);
+    const fstats=fstatSync(fd);
+    if(!fstats.isFile())throw Object.assign(new Error(name+' must be a regular file.'),{seedError:true});
+    if(fstats.size>maxRead)throw Object.assign(new Error(name+' is '+fstats.size+' bytes; the limit is '+limit+'.'),{seedError:true});
+    const chunks=[];let total=0;
+    const buf=Buffer.allocUnsafe(Math.min(65536,maxRead+1));
+    for(;;){
+      const n=readSync(fd,buf,0,Math.min(buf.length,maxRead+1-total),null);
+      if(n<=0)break;
+      total+=n;
+      if(total>maxRead)throw Object.assign(new Error(name+' is '+total+' bytes; the limit is '+limit+'.'),{seedError:true});
+      chunks.push(Buffer.from(buf.subarray(0,n)));
+    }
+    return Buffer.concat(chunks,total);
+  }catch(e){
+    if(e.seedError)throw e;
+    throw new Error(name+' could not be read ('+(e.code??e.message)+').');
+  }finally{
+    if(fd!==undefined){try{closeSync(fd);}catch{}}
+  }
+}
+export function readSeed(a,{allowFilePath=true}={}){
+  if(!a||typeof a!=='object'||Array.isArray(a))throw new Error('Provide goal or goalFile.');
   const seed={requestId:a.requestId,goal:a.goal,context:a.context};
   for(const field of ['goal','context']){
     const file=a[field+'File'];if(file===undefined)continue;const name=field+'File';
+    if(!allowFilePath)throw new Error(name+' is not allowed over HTTP; supply inline '+field+' instead.');
     if(a[field]!==undefined)throw new Error('Pass '+field+' or '+name+', not both.');
     if(typeof file!=='string'||!path.isAbsolute(file))throw new Error(name+' must be an absolute path.');
-    let size;try{size=statSync(file).size;}catch(e){throw new Error(name+' could not be read ('+(e.code??e.message)+').');}
-    if(size>SEED_LIMITS[field]+3)throw new Error(name+' is '+size+' bytes; the limit is '+SEED_LIMITS[field]+'.');
-    let text;try{text=new TextDecoder('utf-8',{fatal:true}).decode(readFileSync(file));}catch(e){throw new Error(name+' is not valid UTF-8 text.');}
+    const raw=readBoundedRegularFile(file,name,SEED_LIMITS[field]);
+    let text;try{text=new TextDecoder('utf-8',{fatal:true}).decode(raw);}catch{throw new Error(name+' is not valid UTF-8 text.');}
     if(text.charCodeAt(0)===0xFEFF)text=text.slice(1);
     if(Buffer.byteLength(text)>SEED_LIMITS[field])throw new Error(name+' is '+Buffer.byteLength(text)+' bytes; the limit is '+SEED_LIMITS[field]+'.');
     seed[field]=text;
@@ -29,7 +60,7 @@ export const schemas={
   goal_loop_catalog:schema('List the installed research backends (Codex, Claude Code, ACP agents such as Devin, configured OpenAI-compatible endpoints), their honest capabilities (tool-free proof, usage meter, billing) and every model with its efforts and speeds. Unavailable backends are listed with the reason. No inference.',{},[]),
   goal_loop_evidence:schema('Submit attributed evidence or corrections. They reach the next eligible thinker round without waiting for recording. Retain requestId; changed payload conflicts. Use current input revision. Put several related measurements in one item rather than many small ones: every item is also re-read by the tracker.',{sessionId,requestId:{type:'string',description:'Retry key; reuse it with the identical payload on retry.'},expectedInputRevision:{type:'integer',description:'inputRevision from goal_loop_status.'},text:{type:'string',description:'The measurement, result or correction itself.'},provenance:{type:'string',description:'How it was obtained: command, tool, file or person.'},sourceRevision:{type:'string',description:'The commit, version or build it was measured on.'},observedAt:{type:'string',description:'ISO time it was observed; take it from the real clock.'},status:{type:'string',enum:['observed','reported','hypothesis','stale'],description:'observed = you measured it; reported = someone else did; hypothesis = unverified; stale = no longer current.'},supersedes:{type:'string',description:'Optional evidence ID this corrects.'},attachments:{type:'array',description:'Optional local PNG, JPEG, or WebP image attachments (up to 4, max 5 MiB each).',items:{type:'object',properties:{filename:{type:'string'},mimeType:{type:'string',enum:['image/png','image/jpeg','image/webp']},dataBase64:{type:'string'},filePath:{type:'string'}},required:['mimeType'],additionalProperties:false}}},['sessionId','requestId','expectedInputRevision','text','provenance','sourceRevision','observedAt','status']),
   goal_loop_read:schema('Read the lossless document plus current feedback, paged verbatim source rounds or additive organization revisions. Every published source appears in the document before the tracker responds; nothing is selected for omission.',{sessionId,view:{type:'string',enum:['synthesis','sources','revisions','inputs']},after:{type:'integer'},limit:{type:'integer'}},['sessionId','view']),
-  goal_loop_search:schema('Full-text search across all local research sessions covering objectives, verbatim thinker rounds, tracker notes, and evidence records. Returns ranked matches with highlighted snippets.',{query:{type:'string',description:'Search terms or phrase.'},sessionId:{type:'string',description:'Optional session ID to restrict search.'},recordType:{type:'string',enum:['objective','round','note','evidence'],description:'Optional record type filter.'},since:{type:'string',description:'Optional ISO date/time lower bound (inclusive).'},until:{type:'string',description:'Optional ISO date/time upper bound (inclusive).'},limit:{type:'integer',description:'Maximum matches to return (1–50, default 20).'}},['query']),
+  goal_loop_search:schema('Full-text search across all local research sessions covering objectives, verbatim thinker rounds, tracker notes, and evidence records. Returns trust-ranked matches with highlighted snippets, verification verdicts, and citation/supersession lineage.',{query:{type:'string',description:'Search terms or phrase.'},sessionId:{type:'string',description:'Optional session ID to restrict search.'},recordType:{type:'string',enum:['objective','round','note','evidence'],description:'Optional record type filter.'},since:{type:'string',description:'Optional ISO date/time lower bound (inclusive).'},until:{type:'string',description:'Optional ISO date/time upper bound (inclusive).'},limit:{type:'integer',description:'Maximum matches to return (1–50, default 20).'}},['query']),
   goal_loop_export:schema('Save a consistent hash-manifested research package containing inputs, source archive, revision history and receipts. No inference.',{sessionId},['sessionId'])
 };
 // Thinkers the caller did not choose: the strongest model actually installed.
@@ -48,7 +79,15 @@ export function toolService(runtime,web){
   return async(name,a={})=>{
     let value;const store=runtime.store;
     switch(name){
-      case 'goal_loop_start':{const seed=readSeed(a);const configuration=a.configuration?.thinkers?a.configuration:{...a.configuration,thinkers:[defaultThinker(await readCatalog())]};const id=store.prepare(seed);value=runtime.start(id,configuration);break;}
+      case 'goal_loop_start':{
+        const seed=readSeed(a);
+        if(a.configuration!==undefined&&(!a.configuration||typeof a.configuration!=='object'||Array.isArray(a.configuration)))throw new Error('configuration must be an object');
+        const rawConfig=a.configuration?.thinkers?a.configuration:{...a.configuration,thinkers:[defaultThinker(await readCatalog())]};
+        const validated=validateConfiguration(rawConfig);
+        const id=store.prepare(seed);
+        value=runtime.start(id,validated);
+        break;
+      }
       case 'goal_loop_status':value=runtime.status(a.sessionId,{includeDocument:a.includeDocument});break;
       case 'goal_loop_control':value=await runtime.control(a.sessionId,a.action,{trackerContextBytes:a.trackerContextBytes});break;
       case 'goal_loop_catalog':value=await readCatalog();break;

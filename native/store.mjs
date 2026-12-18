@@ -73,6 +73,26 @@ function formatSnippet(raw){
   if(typeof raw!=='string')return '';
   return raw.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('\u0001','<mark>').replaceAll('\u0002','</mark>');
 }
+function aggregateVerdict(list){
+  if(!list?.length)return null;
+  if(list.some(v=>v.verdict==='contradicted'))return 'contradicted';
+  if(list.some(v=>v.verdict==='unsupported'))return 'unsupported';
+  if(list.some(v=>v.verdict==='supported'))return 'supported';
+  return 'unverified';
+}
+function summarizeVerdicts(list){
+  if(!list?.length)return null;
+  const counts={supported:0,unsupported:0,contradicted:0,unverified:0};
+  for(const v of list)if(v.verdict in counts)counts[v.verdict]++;
+  return counts;
+}
+function searchTrustTier(item){
+  if(item.verdict==='contradicted')return 4;
+  if(item.superseded)return 3;
+  if(item.verdict==='unsupported'||item.evidenceStatus==='stale')return 2;
+  if(item.verdict==='supported')return 0;
+  return 1;
+}
 function parseAttachments(attachments,{allowFilePath=true}={}){
   if(attachments===undefined||attachments===null)return [];
   if(!Array.isArray(attachments))throw new Error('attachments must be an array');
@@ -120,6 +140,7 @@ export class Store {
       "CREATE TABLE IF NOT EXISTS verifications(sequence INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,revision_sequence INTEGER NOT NULL,claim_id TEXT NOT NULL,verdict TEXT NOT NULL,rationale TEXT NOT NULL,cited_sources TEXT NOT NULL,cited_evidence TEXT NOT NULL,claim_hash TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(session_id,revision_sequence,claim_id));"+
       "CREATE TABLE IF NOT EXISTS evidence_assets(id TEXT NOT NULL,session_id TEXT NOT NULL,evidence_uid TEXT NOT NULL,filename TEXT NOT NULL,mime_type TEXT NOT NULL,ext TEXT NOT NULL,bytes INTEGER NOT NULL,sha256 TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(session_id,id));"+
       "CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(session_id UNINDEXED,record_type UNINDEXED,record_id UNINDEXED,title,body,created_at UNINDEXED,tokenize='unicode61');"+
+      "CREATE TABLE IF NOT EXISTS search_index_keys(session_id TEXT NOT NULL,record_type TEXT NOT NULL,record_id TEXT NOT NULL,fts_rowid INTEGER NOT NULL,PRIMARY KEY(session_id,record_type,record_id));"+
       "CREATE INDEX IF NOT EXISTS source_session ON sources(session_id,sequence);CREATE INDEX IF NOT EXISTS revision_session ON revisions(session_id,sequence);CREATE INDEX IF NOT EXISTS audit_session ON audit(session_id,sequence);CREATE INDEX IF NOT EXISTS verification_session ON verifications(session_id,revision_sequence,sequence);CREATE INDEX IF NOT EXISTS asset_session ON evidence_assets(session_id,evidence_uid);");
     for(const [table,columns] of Object.entries({runs:{owner_token:"TEXT NOT NULL DEFAULT ''",epoch:'INTEGER NOT NULL DEFAULT 1'},sources:{uid:"TEXT NOT NULL DEFAULT ''",input_revision:'INTEGER NOT NULL DEFAULT 1',feedback_revision:'INTEGER NOT NULL DEFAULT 0'},revisions:{input_revision:'INTEGER NOT NULL DEFAULT 1',feedback:"TEXT NOT NULL DEFAULT '{}' "},exports:{verification_head:'INTEGER NOT NULL DEFAULT 0'}})){
       const known=this.db.prepare('PRAGMA table_info('+table+')').all().map(c=>c.name);
@@ -138,26 +159,49 @@ export class Store {
     this.backfillSearchIndex();
     this.db.prepare('INSERT INTO controllers VALUES(?,?,?)').run(this.instance,process.pid,JSON.stringify(ownProcess));
   }
-  indexSearch(sessionId,recordType,recordId,title,body,createdAt){
-    this.db.prepare('DELETE FROM search_index WHERE session_id=? AND record_type=? AND record_id=?').run(sessionId,recordType,recordId);
-    this.db.prepare('INSERT INTO search_index(session_id,record_type,record_id,title,body,created_at) VALUES(?,?,?,?,?,?)').run(sessionId,recordType,recordId,title??'',body??'',createdAt??iso());
+  indexSearch(sessionId,recordType,recordId,title,body,createdAt,{isNew=false}={}){
+    if(!isNew){
+      const existing=this.db.prepare('SELECT fts_rowid FROM search_index_keys WHERE session_id=? AND record_type=? AND record_id=?').get(sessionId,recordType,recordId);
+      if(existing)this.db.prepare('DELETE FROM search_index WHERE rowid=?').run(existing.fts_rowid);
+    }
+    const ins=this.db.prepare('INSERT INTO search_index(session_id,record_type,record_id,title,body,created_at) VALUES(?,?,?,?,?,?)').run(sessionId,recordType,recordId,title??'',body??'',createdAt??iso());
+    this.db.prepare('INSERT INTO search_index_keys(session_id,record_type,record_id,fts_rowid) VALUES(?,?,?,?) ON CONFLICT(session_id,record_type,record_id) DO UPDATE SET fts_rowid=excluded.fts_rowid').run(sessionId,recordType,recordId,Number(ins.lastInsertRowid));
   }
   backfillSearchIndex(){
+    const expected=this.db.prepare('SELECT (SELECT count(*) FROM workspaces)+(SELECT count(*) FROM sources)+(SELECT count(*) FROM revisions)+(SELECT count(*) FROM evidence) n').get().n;
     const indexed=this.db.prepare('SELECT count(*) n FROM search_index').get().n;
-    const workspaces=this.db.prepare('SELECT * FROM workspaces').all();
-    if(indexed>0||!workspaces.length)return;
+    const keys=this.db.prepare('SELECT count(*) n FROM search_index_keys').get().n;
+    if(expected===0&&indexed===0&&keys===0)return;
+    if(expected===indexed&&expected===keys)return;
     this.transaction(()=>{
-      for(const w of workspaces)this.indexSearch(w.id,'objective',w.id,'Objective',w.goal+(w.context?'\n'+w.context:''),w.created_at);
-      for(const s of this.db.prepare('SELECT * FROM sources ORDER BY sequence').all())this.indexSearch(s.session_id,'round',s.uid,'Thinker '+s.thinker+' · Round '+s.round,s.text,s.created_at);
-      const revCounts=new Map();
-      for(const r of this.db.prepare('SELECT * FROM revisions ORDER BY sequence').all()){
-        const n=(revCounts.get(r.session_id)??0)+1;revCounts.set(r.session_id,n);
-        const fb=JSON.parse(r.feedback||'{}'),extra=(fb.findings??[]).map(f=>f.summary).join('\n');
-        this.indexSearch(r.session_id,'note','revision-'+r.sequence,'Tracker notes · Revision '+n,r.markdown+(extra?'\n'+extra:''),r.created_at);
+      if(indexed===0){
+        this.db.exec('DELETE FROM search_index_keys');
+      }else{
+        this.db.exec('DELETE FROM search_index_keys WHERE fts_rowid NOT IN (SELECT rowid FROM search_index)');
+        this.db.exec('INSERT OR IGNORE INTO search_index_keys(session_id,record_type,record_id,fts_rowid) SELECT session_id,record_type,record_id,max(rowid) FROM search_index GROUP BY session_id,record_type,record_id');
+        const dedupedKeys=this.db.prepare('SELECT count(*) n FROM search_index_keys').get().n;
+        if(indexed>dedupedKeys)this.db.exec('DELETE FROM search_index WHERE rowid NOT IN (SELECT fts_rowid FROM search_index_keys)');
       }
-      for(const e of this.db.prepare('SELECT * FROM evidence ORDER BY sequence').all()){
+      for(const w of this.db.prepare("SELECT w.* FROM workspaces w WHERE NOT EXISTS (SELECT 1 FROM search_index_keys k WHERE k.session_id=w.id AND k.record_type='objective' AND k.record_id=w.id)").all()){
+        this.indexSearch(w.id,'objective',w.id,'Objective',w.goal+(w.context?'\n'+w.context:''),w.created_at,{isNew:true});
+      }
+      for(const s of this.db.prepare("SELECT s.* FROM sources s WHERE NOT EXISTS (SELECT 1 FROM search_index_keys k WHERE k.session_id=s.session_id AND k.record_type='round' AND k.record_id=s.uid) ORDER BY s.sequence").all()){
+        this.indexSearch(s.session_id,'round',s.uid,'Thinker '+s.thinker+' · Round '+s.round,s.text,s.created_at,{isNew:true});
+      }
+      const missingRevCount=this.db.prepare("SELECT count(*) n FROM revisions r WHERE NOT EXISTS (SELECT 1 FROM search_index_keys k WHERE k.session_id=r.session_id AND k.record_type='note' AND k.record_id=('revision-'||r.sequence))").get().n;
+      if(missingRevCount>0){
+        const numbered=this.db.prepare("SELECT r.*, ROW_NUMBER() OVER (PARTITION BY r.session_id ORDER BY r.sequence) AS rev_num FROM revisions r ORDER BY r.sequence").all();
+        const existingNotes=new Set(this.db.prepare("SELECT session_id||':'||record_id k FROM search_index_keys WHERE record_type='note'").all().map(x=>x.k));
+        for(const r of numbered){
+          const recId='revision-'+r.sequence;
+          if(existingNotes.has(r.session_id+':'+recId))continue;
+          const fb=JSON.parse(r.feedback||'{}'),extra=(fb.findings??[]).map(f=>f.summary).join('\n');
+          this.indexSearch(r.session_id,'note',recId,'Tracker notes · Revision '+r.rev_num,r.markdown+(extra?'\n'+extra:''),r.created_at,{isNew:true});
+        }
+      }
+      for(const e of this.db.prepare("SELECT e.* FROM evidence e WHERE NOT EXISTS (SELECT 1 FROM search_index_keys k WHERE k.session_id=e.session_id AND k.record_type='evidence' AND k.record_id=e.uid) ORDER BY e.sequence").all()){
         const p=JSON.parse(e.payload||'{}');
-        this.indexSearch(e.session_id,'evidence',e.uid,(p.status||'')+' · '+(p.provenance||''),(p.text||'')+'\n'+(p.provenance||''),e.created_at);
+        this.indexSearch(e.session_id,'evidence',e.uid,(p.status||'')+' · '+(p.provenance||''),(p.text||'')+'\n'+(p.provenance||''),e.created_at,{isNew:true});
       }
     });
   }
@@ -169,12 +213,13 @@ export class Store {
     if(since!==undefined&&since!==null&&since!==''&&!Number.isFinite(Date.parse(since)))throw new Error('Invalid since date');
     if(until!==undefined&&until!==null&&until!==''&&!Number.isFinite(Date.parse(until)))throw new Error('Invalid until date');
     const max=Math.max(1,Math.min(50,Number.isInteger(limit)?limit:20));
+    const candidateLimit=Math.min(200,Math.max(max*4,50));
     const where=['search_index MATCH ?'],params=[fts];
     if(sessionId){where.push('search_index.session_id = ?');params.push(sessionId);}
     if(recordType){where.push('search_index.record_type = ?');params.push(recordType);}
     if(since){where.push('search_index.created_at >= ?');params.push(new Date(since).toISOString());}
     if(until){where.push('search_index.created_at <= ?');params.push(new Date(until).toISOString());}
-    params.push(max);
+    params.push(candidateLimit);
     const sql="SELECT search_index.session_id, search_index.record_type, search_index.record_id, search_index.title, search_index.created_at, "+
       "snippet(search_index, 4, '\u0001', '\u0002', '…', 24) AS body_snippet, "+
       "snippet(search_index, 3, '\u0001', '\u0002', '…', 16) AS title_snippet, "+
@@ -182,10 +227,96 @@ export class Store {
       "FROM search_index LEFT JOIN workspaces ON workspaces.id = search_index.session_id "+
       "WHERE "+where.join(' AND ')+" ORDER BY score ASC, search_index.created_at DESC LIMIT ?";
     const rows=this.db.prepare(sql).all(...params);
-    const results=rows.map(r=>{
+    const sessionMeta=new Map();
+    const getSessionMeta=sid=>{
+      let m=sessionMeta.get(sid);
+      if(m)return m;
+      const allVer=this.verifications(sid);
+      const effectiveVer=this.effectiveVerifications(sid);
+      const verByRev=new Map(),verBySource=new Map(),verByEvidence=new Map();
+      for(const v of allVer){
+        const list=verByRev.get(v.revision_sequence)??[];list.push(v);verByRev.set(v.revision_sequence,list);
+      }
+      for(const v of effectiveVer){
+        for(const s of v.citedSources??[]){const list=verBySource.get(s)??[];list.push(v);verBySource.set(s,list);}
+        for(const e of v.citedEvidence??[]){const list=verByEvidence.get(e)??[];list.push(v);verByEvidence.set(e,list);}
+      }
+      const evRows=this.db.prepare('SELECT uid,payload FROM evidence WHERE session_id=? ORDER BY sequence').all(sid);
+      const evByUid=new Map(),supersededBy=new Map();
+      for(const er of evRows){
+        const ep=JSON.parse(er.payload||'{}');
+        evByUid.set(er.uid,ep);
+        if(typeof ep.supersedes==='string'&&ep.supersedes){
+          const list=supersededBy.get(ep.supersedes)??[];list.push(er.uid);supersededBy.set(ep.supersedes,list);
+        }
+      }
+      const revBySeq=new Map();
+      for(const rr of this.db.prepare('SELECT sequence,feedback FROM revisions WHERE session_id=?').all(sid)){
+        revBySeq.set(rr.sequence,JSON.parse(rr.feedback||'{}'));
+      }
+      m={verByRev,verBySource,verByEvidence,evByUid,supersededBy,revBySeq};
+      sessionMeta.set(sid,m);
+      return m;
+    };
+    const toPublicVer=list=>list.map(v=>({claimId:v.claim_id,verdict:v.verdict,rationale:v.rationale,citedSources:v.citedSources??[],citedEvidence:v.citedEvidence??[]}));
+    const enriched=rows.map(r=>{
       const rawSnippet=r.body_snippet&&r.body_snippet.includes('\u0001')?r.body_snippet:(r.title_snippet&&r.title_snippet.includes('\u0001')?r.title_snippet:r.body_snippet||r.title||'');
-      return {sessionId:r.session_id,sessionGoal:r.session_goal??'',recordType:r.record_type,recordId:r.record_id,title:r.title,snippet:formatSnippet(rawSnippet),score:r.score,createdAt:r.created_at};
+      const m=getSessionMeta(r.session_id);
+      let matchedVer=[],sourceIds=new Set(),evidenceIds=new Set(),evidenceStatus=null,supersedes=null,supersededByList=[];
+      if(r.record_type==='note'){
+        const revSeq=Number(String(r.record_id||'').replace(/^revision-/,''));
+        matchedVer=Number.isInteger(revSeq)?(m.verByRev.get(revSeq)??[]):[];
+        const fb=Number.isInteger(revSeq)?m.revBySeq.get(revSeq):null;
+        for(const item of [...(fb?.findings??[]),...(fb?.questions??[])]){
+          for(const s of item.sourceIds??[])sourceIds.add(s);
+          for(const e of item.evidenceIds??[])evidenceIds.add(e);
+        }
+        for(const v of matchedVer){
+          for(const s of v.citedSources??[])sourceIds.add(s);
+          for(const e of v.citedEvidence??[])evidenceIds.add(e);
+        }
+      }else if(r.record_type==='round'){
+        matchedVer=m.verBySource.get(r.record_id)??[];
+        sourceIds.add(r.record_id);
+        for(const v of matchedVer){
+          for(const s of v.citedSources??[])sourceIds.add(s);
+          for(const e of v.citedEvidence??[])evidenceIds.add(e);
+        }
+      }else if(r.record_type==='evidence'){
+        const ep=m.evByUid.get(r.record_id);
+        evidenceStatus=ep?.status??null;
+        supersedes=typeof ep?.supersedes==='string'&&ep.supersedes?ep.supersedes:null;
+        supersededByList=m.supersededBy.get(r.record_id)??[];
+        matchedVer=m.verByEvidence.get(r.record_id)??[];
+        evidenceIds.add(r.record_id);
+        if(supersedes)evidenceIds.add(supersedes);
+        for(const sb of supersededByList)evidenceIds.add(sb);
+        for(const v of matchedVer){
+          for(const s of v.citedSources??[])sourceIds.add(s);
+          for(const e of v.citedEvidence??[])evidenceIds.add(e);
+        }
+      }
+      return {
+        sessionId:r.session_id,
+        sessionGoal:r.session_goal??'',
+        recordType:r.record_type,
+        recordId:r.record_id,
+        title:r.title,
+        snippet:formatSnippet(rawSnippet),
+        score:r.score,
+        createdAt:r.created_at,
+        verdict:aggregateVerdict(matchedVer),
+        verdictSummary:summarizeVerdicts(matchedVer),
+        verifications:toPublicVer(matchedVer),
+        citations:{sourceIds:[...sourceIds],evidenceIds:[...evidenceIds]},
+        evidenceStatus,
+        supersedes,
+        supersededBy:supersededByList,
+        superseded:supersededByList.length>0,
+      };
     });
+    enriched.sort((a,b)=>(searchTrustTier(a)-searchTrustTier(b))||(a.score-b.score)||b.createdAt.localeCompare(a.createdAt));
+    const results=enriched.slice(0,max);
     const groupMap=new Map();
     for(const item of results){
       let g=groupMap.get(item.sessionId);
@@ -199,7 +330,7 @@ export class Store {
     bounded(goal,'goal',20000);if(typeof context!=='string'||Buffer.byteLength(context)>500000)throw new Error('Provide bounded project context');bounded(requestId,'requestId',128);
     const old=this.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
     if(old){if(old.goal!==goal||old.context!==context)throw new Error('Request ID was reused with different input');return old.id;}
-    return this.transaction(()=>{const id=randomUUID(),now=iso();this.db.prepare('INSERT INTO workspaces VALUES(?,?,?,?,?)').run(id,requestId,goal,context,now);this.makePacket(id);this.indexSearch(id,'objective',id,'Objective',goal+(context?'\n'+context:''),now);return id;});
+    return this.transaction(()=>{const id=randomUUID(),now=iso();this.db.prepare('INSERT INTO workspaces VALUES(?,?,?,?,?)').run(id,requestId,goal,context,now);this.makePacket(id);this.indexSearch(id,'objective',id,'Objective',goal+(context?'\n'+context:''),now,{isNew:true});return id;});
   }
   workspace(id){const row=this.db.prepare('SELECT * FROM workspaces WHERE id=?').get(id);if(!row)throw new Error('Unknown workspace');return row;}
   packet(id){this.workspace(id);let p=this.db.prepare('SELECT * FROM packets WHERE session_id=? ORDER BY revision DESC LIMIT 1').get(id);if(!p){this.makePacket(id);p=this.db.prepare('SELECT * FROM packets WHERE session_id=? ORDER BY revision DESC LIMIT 1').get(id);}return {...p,data:JSON.parse(p.data)};}
@@ -241,8 +372,8 @@ export class Store {
       for(let i=0,total=0;i<batch.length;i++){total+=Buffer.byteLength(batch[i].text);if(i>0&&total>batchBytes){batch.length=i;break;}}
       const through=batch.at(-1)?.sequence??latest?.through_source??0;
       const validSourceIds=batchLimit?this.db.prepare('SELECT uid FROM sources WHERE session_id=? AND sequence<=?').all(id,through).map(s=>s.uid):[];
-      const verifications=latest?this.verifications(id,latest.sequence):[];
-      const verificationSequence=this.db.prepare('SELECT coalesce(max(sequence),0) seq FROM verifications WHERE session_id=?').get(id).seq;
+      const verifications=this.effectiveVerifications(id);
+      const verificationSequence=verifications.reduce((max,v)=>Math.max(max,v.sequence),0);
       return {packet,evidence,latest,feedbackRevision,batch,through,validSourceIds,verifications,verificationSequence};
     },true);
   }
@@ -281,7 +412,7 @@ export class Store {
           }
         }
         this.makePacket(id);
-        this.indexSearch(id,'evidence',uid,payload.status+' · '+payload.provenance,payload.text+'\n'+payload.provenance,now);
+        this.indexSearch(id,'evidence',uid,payload.status+' · '+payload.provenance,payload.text+'\n'+payload.provenance,now,{isNew:true});
         this.audit(id,'controller','evidence',{evidenceId:uid,inputRevision:revision,hash,...(savedAssets.length?{assetCount:savedAssets.length}:{})});
         return {evidenceId:uid,inputRevision:revision,hash,replayed:false,...(savedAssets.length?{assets:savedAssets}:{})};
       });
@@ -316,7 +447,7 @@ export class Store {
     if(Buffer.byteLength(s.text)>2097152)throw new Error('Published output exceeded the 2 MiB per-turn limit');
     const old=this.db.prepare('SELECT * FROM sources WHERE session_id=? AND event_id=?').get(id,s.turnId);if(old){if(old.text!==s.text)throw new Error('Source identity conflict');return old;}
     if(this.counts(id).bytes+Buffer.byteLength(s.text)>67108864)throw new Error('Workspace source limit reached (64 MiB)');
-    return this.transaction(()=>{const uid='source-'+randomUUID(),now=iso();this.db.prepare('INSERT INTO sources(session_id,event_id,thinker,round,thread_id,turn_id,model,text,created_at,uid,input_revision,feedback_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.turnId,s.thinker,s.round,s.threadId,s.turnId,s.model,s.text,now,uid,s.inputRevision??1,s.feedbackRevision??0);if(s.operationId)this.releaseSource(s.operationId);this.indexSearch(id,'round',uid,'Thinker '+s.thinker+' · Round '+s.round,s.text,now);this.audit(id,'thinker','checkpoint',{sourceId:uid,thinker:s.thinker,round:s.round,turnId:s.turnId});return this.db.prepare('SELECT * FROM sources WHERE session_id=? AND uid=?').get(id,uid);});
+    return this.transaction(()=>{const uid='source-'+randomUUID(),now=iso();this.db.prepare('INSERT INTO sources(session_id,event_id,thinker,round,thread_id,turn_id,model,text,created_at,uid,input_revision,feedback_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.turnId,s.thinker,s.round,s.threadId,s.turnId,s.model,s.text,now,uid,s.inputRevision??1,s.feedbackRevision??0);if(s.operationId)this.releaseSource(s.operationId);this.indexSearch(id,'round',uid,'Thinker '+s.thinker+' · Round '+s.round,s.text,now,{isNew:true});this.audit(id,'thinker','checkpoint',{sourceId:uid,thinker:s.thinker,round:s.round,turnId:s.turnId});return this.db.prepare('SELECT * FROM sources WHERE session_id=? AND uid=?').get(id,uid);});
   }
   sources(id,after=0,limit=100000){return this.db.prepare('SELECT * FROM sources WHERE session_id=? AND sequence>? ORDER BY sequence LIMIT ?').all(id,after,limit);}
   counts(id,after=0){return this.db.prepare('SELECT count(*) n,coalesce(max(sequence),0) head,coalesce(sum(length(CAST(text AS BLOB))),0) bytes,min(created_at) oldest FROM sources WHERE session_id=? AND sequence>?').get(id,after);}
@@ -366,7 +497,7 @@ export class Store {
       const ins=this.db.prepare('INSERT INTO revisions(session_id,through_source,markdown,created_at,input_revision,feedback) VALUES(?,?,?,?,?,?)').run(id,through,markdown,now,inputRevision,JSON.stringify(feedback));
       const revSeq=Number(ins.lastInsertRowid),revNum=this.head(id).revision;
       const findingText=(feedback.findings??[]).map(f=>f.summary).join('\n');
-      this.indexSearch(id,'note','revision-'+revSeq,'Tracker notes · Revision '+revNum,markdown+(findingText?'\n'+findingText:''),now);
+      this.indexSearch(id,'note','revision-'+revSeq,'Tracker notes · Revision '+revNum,markdown+(findingText?'\n'+findingText:''),now,{isNew:true});
       this.audit(id,'tracker','document',{throughSource:through,inputRevision,revisionSequence:revSeq});
     });if(exportNow)this.export(id);
   }
@@ -398,6 +529,16 @@ export class Store {
   verifications(id,revisionSequence=null){
     const rows=revisionSequence!==null?this.db.prepare('SELECT * FROM verifications WHERE session_id=? AND revision_sequence=? ORDER BY sequence').all(id,revisionSequence):this.db.prepare('SELECT * FROM verifications WHERE session_id=? ORDER BY sequence').all(id);
     return rows.map(r=>({...r,citedSources:JSON.parse(r.cited_sources),citedEvidence:JSON.parse(r.cited_evidence)}));
+  }
+  effectiveVerifications(id){
+    const latestByClaim=new Map();
+    for(const v of this.verifications(id)){
+      const prev=latestByClaim.get(v.claim_id);
+      if(!prev||v.revision_sequence>prev.revision_sequence||(v.revision_sequence===prev.revision_sequence&&v.sequence>=prev.sequence)){
+        latestByClaim.set(v.claim_id,v);
+      }
+    }
+    return [...latestByClaim.values()].sort((a,b)=>a.sequence-b.sequence);
   }
   latestVerifications(id){
     const rev=this.latest(id);
@@ -486,18 +627,28 @@ export class Store {
   }}
   package(id){
     this.packet(id);
-    const payload=this.transaction(()=>{
-      const assetDir=confinedPath(confinedPath(this.directory,id),'assets');
-      const rawAssets=this.db.prepare('SELECT * FROM evidence_assets WHERE session_id=? ORDER BY rowid').all(id).map(a=>{
-        if(!ASSET_ID_RE.test(a.id)||ALLOWED_IMAGE_TYPES[a.mime_type]!==a.ext)throw new Error('Invalid evidence asset metadata: '+a.id);
-        const filePath=confinedPath(assetDir,a.id+'.'+a.ext);
-        if(!existsSync(filePath))throw new Error('Evidence asset file missing: '+a.id);
-        const bytes=readFileSync(filePath);
-        if(bytes.length!==a.bytes||digestBuffer(bytes)!==a.sha256)throw new Error('Evidence asset integrity mismatch: '+a.id);
-        return {...a,dataBase64:bytes.toString('base64')};
-      });
-      return {schemaVersion:1,workspace:this.workspace(id),run:this.run(id),sources:this.sources(id),revisions:this.db.prepare('SELECT * FROM revisions WHERE session_id=? ORDER BY sequence').all(id),evidence:this.db.prepare('SELECT * FROM evidence WHERE session_id=? ORDER BY sequence').all(id),packets:this.db.prepare('SELECT * FROM packets WHERE session_id=? ORDER BY revision').all(id),verifications:this.db.prepare('SELECT * FROM verifications WHERE session_id=? ORDER BY sequence').all(id),assets:rawAssets,audit:this.db.prepare('SELECT * FROM audit WHERE session_id=? ORDER BY sequence').all(id),markdown:this.document(id)};
+    const snap=this.transaction(()=>({
+      workspace:this.workspace(id),
+      run:this.run(id),
+      sources:this.sources(id),
+      revisions:this.db.prepare('SELECT * FROM revisions WHERE session_id=? ORDER BY sequence').all(id),
+      evidence:this.db.prepare('SELECT * FROM evidence WHERE session_id=? ORDER BY sequence').all(id),
+      packets:this.db.prepare('SELECT * FROM packets WHERE session_id=? ORDER BY revision').all(id),
+      verifications:this.db.prepare('SELECT * FROM verifications WHERE session_id=? ORDER BY sequence').all(id),
+      assetRows:this.db.prepare('SELECT * FROM evidence_assets WHERE session_id=? ORDER BY rowid').all(id),
+      audit:this.db.prepare('SELECT * FROM audit WHERE session_id=? ORDER BY sequence').all(id),
+      markdown:this.document(id),
+    }),true);
+    const assetDir=confinedPath(confinedPath(this.directory,id),'assets');
+    const rawAssets=snap.assetRows.map(a=>{
+      if(!ASSET_ID_RE.test(a.id)||ALLOWED_IMAGE_TYPES[a.mime_type]!==a.ext)throw new Error('Invalid evidence asset metadata: '+a.id);
+      const filePath=confinedPath(assetDir,a.id+'.'+a.ext);
+      if(!existsSync(filePath))throw new Error('Evidence asset file missing: '+a.id);
+      const bytes=readFileSync(filePath);
+      if(bytes.length!==a.bytes||digestBuffer(bytes)!==a.sha256)throw new Error('Evidence asset integrity mismatch: '+a.id);
+      return {...a,dataBase64:bytes.toString('base64')};
     });
+    const payload={schemaVersion:1,workspace:snap.workspace,run:snap.run,sources:snap.sources,revisions:snap.revisions,evidence:snap.evidence,packets:snap.packets,verifications:snap.verifications,assets:rawAssets,audit:snap.audit,markdown:snap.markdown};
     const manifest=Object.fromEntries(Object.entries(payload).map(([k,v])=>[k,digest(v)])),bundle={format:'goal-loop-research-package-v1',manifest,payload},dir=path.join(this.directory,id);Store.verifyPackage(bundle);mkdirSync(dir,{recursive:true});const file=path.join(dir,'research.goal-loop.json');writeFileSync(file+'.tmp',JSON.stringify(bundle,null,2));renameSync(file+'.tmp',file);return {path:file,hash:digest(bundle),sourceCount:payload.sources.length,revisionCount:payload.revisions.length,verificationCount:payload.verifications.length,assetCount:payload.assets.length};
   }
   static verifyPackage(bundle){
@@ -555,12 +706,12 @@ export class Store {
       this.transaction(()=>{
         const now=iso();
         this.db.prepare('INSERT INTO workspaces VALUES(?,?,?,?,?)').run(id,requestId,p.workspace.goal,p.workspace.context,now);
-        this.indexSearch(id,'objective',id,'Objective',p.workspace.goal+(p.workspace.context?'\n'+p.workspace.context:''),now);
+        this.indexSearch(id,'objective',id,'Objective',p.workspace.goal+(p.workspace.context?'\n'+p.workspace.context:''),now,{isNew:true});
         for(const packet of p.packets)this.db.prepare('INSERT INTO packets VALUES(?,?,?,?,?)').run(id,packet.revision,packet.data,packet.hash,packet.created_at);
         for(const e of p.evidence){
           this.db.prepare('INSERT INTO evidence(session_id,uid,request_id,payload,hash,input_revision,created_at) VALUES(?,?,?,?,?,?,?)').run(id,e.uid,e.request_id,e.payload,e.hash,e.input_revision,e.created_at);
           const ep=JSON.parse(e.payload||'{}');
-          this.indexSearch(id,'evidence',e.uid,(ep.status||'')+' · '+(ep.provenance||''),(ep.text||'')+'\n'+(ep.provenance||''),e.created_at);
+          this.indexSearch(id,'evidence',e.uid,(ep.status||'')+' · '+(ep.provenance||''),(ep.text||'')+'\n'+(ep.provenance||''),e.created_at,{isNew:true});
         }
         if(Array.isArray(p.assets)&&p.assets.length){
           const sessionDir=confinedPath(this.directory,id);
@@ -577,13 +728,13 @@ export class Store {
             this.db.prepare('INSERT INTO evidence_assets(id,session_id,evidence_uid,filename,mime_type,ext,bytes,sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(a.id,id,a.evidence_uid,a.filename,a.mime_type,a.ext,a.bytes,a.sha256,a.created_at);
           }
         }
-        const map=new Map();for(const s of p.sources){const r=this.db.prepare('INSERT INTO sources(session_id,event_id,thinker,round,thread_id,turn_id,model,text,created_at,uid,input_revision,feedback_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.event_id,s.thinker,s.round,s.thread_id,s.turn_id,s.model,s.text,s.created_at,s.uid,s.input_revision,s.feedback_revision);map.set(s.sequence,Number(r.lastInsertRowid));this.indexSearch(id,'round',s.uid,'Thinker '+s.thinker+' · Round '+s.round,s.text,s.created_at);}
+        const map=new Map();for(const s of p.sources){const r=this.db.prepare('INSERT INTO sources(session_id,event_id,thinker,round,thread_id,turn_id,model,text,created_at,uid,input_revision,feedback_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.event_id,s.thinker,s.round,s.thread_id,s.turn_id,s.model,s.text,s.created_at,s.uid,s.input_revision,s.feedback_revision);map.set(s.sequence,Number(r.lastInsertRowid));this.indexSearch(id,'round',s.uid,'Thinker '+s.thinker+' · Round '+s.round,s.text,s.created_at,{isNew:true});}
         const revMap=new Map();
         for(const [ri,r] of p.revisions.entries()){
           const ins=this.db.prepare('INSERT INTO revisions(session_id,through_source,markdown,created_at,input_revision,feedback) VALUES(?,?,?,?,?,?)').run(id,map.get(r.through_source),r.markdown,r.created_at,r.input_revision,r.feedback);
           const newSeq=Number(ins.lastInsertRowid);revMap.set(r.sequence,newSeq);
           const fb=JSON.parse(r.feedback||'{}'),extra=(fb.findings??[]).map(f=>f.summary).join('\n');
-          this.indexSearch(id,'note','revision-'+newSeq,'Tracker notes · Revision '+(ri+1),r.markdown+(extra?'\n'+extra:''),r.created_at);
+          this.indexSearch(id,'note','revision-'+newSeq,'Tracker notes · Revision '+(ri+1),r.markdown+(extra?'\n'+extra:''),r.created_at,{isNew:true});
         }
         if(Array.isArray(p.verifications)){
           for(const v of p.verifications){

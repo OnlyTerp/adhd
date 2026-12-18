@@ -51,7 +51,7 @@ export class CodexClient extends EventEmitter {
       }
     });
     this.proc.once('error',e=>this.fail(e));
-    this.proc.once('close',(code,signal)=>this.fail(new Error(`Codex host disconnected (${code??signal})`)));
+    this.proc.once('close',(code,signal)=>{const e=new Error(`Codex host disconnected (${code??signal})`);e.threadClosed=true;e.turnEnded=true;this.fail(e);});
   }
   send(msg){if(this.closed)throw new Error('Codex host is disconnected');this.proc.stdin.write(JSON.stringify(msg)+'\n');}
   request(method,params={}, {timeoutMs=this.requestTimeout}={}) {
@@ -64,6 +64,7 @@ export class CodexClient extends EventEmitter {
   fail(error){
     if(this.closed)return;this.closed=true;
     error.code=this.closing?'HOST_CLOSED':'HOST_DISCONNECTED';
+    if(this.proc.exitCode!==null||this.proc.signalCode!==null){error.threadClosed=true;error.turnEnded=true;}
     for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(error);}this.pending.clear();
     this.emit('disconnect',error);
   }

@@ -452,7 +452,10 @@ async function runStudioSearch(){
           const pill=document.createElement('span');pill.className='search-type-pill';pill.textContent=hit.recordType;
           const title=document.createElement('span');title.textContent=hit.title;
           const when=document.createElement('span');when.textContent=whenText(hit.createdAt);
-          meta.append(pill,title,when);
+          meta.append(pill,title);
+          if(hit.verdict){const vb=document.createElement('span');vb.className='verify-badge';vb.dataset.verdict=hit.verdict;vb.textContent=verdictLabel(hit.verdict);meta.append(vb);}
+          if(hit.superseded){const sb=document.createElement('span');sb.className='evidence-badge';sb.textContent='Superseded';meta.append(sb);}
+          meta.append(when);
           const snip=document.createElement('div');snip.className='search-hit-snippet';
           renderSnippetInto(snip,hit.snippet);
           btn.append(meta,snip);

@@ -216,7 +216,8 @@ class ClaudeThread {
   }
   exited() { return this.proc.exitCode !== null || this.proc.signalCode !== null; }
   close() {
-    return new Promise(resolve => {
+    if (this.closePromise) return this.closePromise;
+    this.closePromise = new Promise(resolve => {
       if (this.exited()) { this.closed = true; resolve(true); return; }
       let force, deadline; const finish = ok => { clearTimeout(force); clearTimeout(deadline); resolve(ok); };
       this.proc.once('close', () => finish(true));
@@ -224,6 +225,7 @@ class ClaudeThread {
       force = setTimeout(() => killTree(this.proc), 1000);
       deadline = setTimeout(() => finish(this.exited()), 6500);
     });
+    return this.closePromise;
   }
 }
 
@@ -235,10 +237,10 @@ function killTree(proc) {
 }
 
 export class ClaudeHost extends EventEmitter {
-  constructor({exe, exeArgs = [], env = process.env, cwd, models = CLAUDE_MODELS} = {}) {
+  constructor({exe, exeArgs = [], env = process.env, cwd, models = CLAUDE_MODELS, identity = processIdentityAsync} = {}) {
     super(); this.exeArgs = exeArgs; this.cwd = cwd; this.modelList = models; this.threads = new Map(); this.closed = false;
     this.allowApiKey = env.GOAL_LOOP_CLAUDE_ALLOW_API_KEY === '1';
-    this.env = childEnvironment(env, this.allowApiKey); this.exeOverride = exe;
+    this.env = childEnvironment(env, this.allowApiKey); this.exeOverride = exe; this.identity = identity;
   }
   async initialize() {
     this.exe = this.exeOverride ?? discoverClaude();
@@ -256,11 +258,25 @@ export class ClaudeHost extends EventEmitter {
       models: this.modelList.map(m => ({id: m.id, label: m.label, efforts: CLAUDE_EFFORTS, maximumReasoning: {value: 'max'}, independentSpeed: true, speeds: [{id: 'standard', label: 'Standard'}]}))};
   }
   async thread(selection, instructions, cwd, {outputSchema} = {}) {
-    if (this.closed) throw new Error('Claude host is closed');
+    const hostClosed = () => Object.assign(new Error('Claude host is closed'), {code: 'HOST_CLOSED'});
+    if (this.closed || this.closing) throw hostClosed();
     this.validate(selection);
     const t = new ClaudeThread(this, {selection, instructions, cwd: cwd ?? this.cwd, outputSchema});
     this.threads.set(t.id, t);
-    t.identity = await processIdentityAsync(t.proc.pid);
+    try {
+      t.identity = await this.identity(t.proc.pid);
+      if (this.closed || this.closing) {
+        t.released = true;
+        this.threads.delete(t.id);
+        await t.close();
+        throw hostClosed();
+      }
+    } catch (e) {
+      t.released = true;
+      this.threads.delete(t.id);
+      await t.close();
+      throw e;
+    }
     return {threadId: t.id, model: selection.modelId, modelProvider: 'anthropic', serviceTier: 'standard', reasoningEffort: selection.reasoning, environmentAccess: false,
       attestation: 'Claude Code init is checked every turn for exact model, subscription credential and tool list; effort is requested, not attested',
       ...(t.schema ? {structuredOutputTool: 'StructuredOutput'} : {})};
@@ -280,7 +296,9 @@ export class ClaudeHost extends EventEmitter {
   async release(threadId) { const t = this.threads.get(threadId); if (!t) return; t.released = true; this.threads.delete(threadId); await t.close(); }
   async close() {
     this.closing = true; this.closed = true;
-    const results = await Promise.all([...this.threads.values()].map(t => t.close()));
+    const threads = [...this.threads.values()];
+    const results = await Promise.all(threads.map(t => t.close()));
+    for (const t of threads) this.threads.delete(t.id);
     return {confirmed: results.every(Boolean)};
   }
 }

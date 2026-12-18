@@ -53,6 +53,7 @@ function trackerChoice(t,thinkers){
   return selection({...thinkers[0],reasoning:undefined},'tracker');
 }
 export function configuration(input={}){
+  if(input===null||typeof input!=='object'||Array.isArray(input))throw new Error('configuration must be an object');
   const thinkers=input.thinkers??[{backend:'codex',modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}];
   const continuous=input.continuous??(input.maxRounds===undefined&&input.maxMinutes===undefined);
   if(typeof continuous!=='boolean')throw new Error('continuous must be a boolean');
@@ -107,6 +108,7 @@ class ResearchRun {
     this.outcome=previous?.detail.outcome??(previous?previous.state:null);
     this.verifierChoice=config.verifier??config.tracker;
     this.verifierEnabled=config.verifierEnabled!==false;
+    this.recordedTurnUsage=new Map();
     this.recorder={status:'waiting',error:null,retries:0,uncertain:false,contextBudgetBytes:config.trackerContextBytes};
     this.verifier={status:'waiting',error:null,verifiedCount:0,totalCount:0,revisionSequence:0};
     this.metrics={submittedBytes:0,generatedBytes:0,turns:0,trackerRotations:0,verifierRotations:0,trackerLatencyMs:0,...previous?.detail.metrics};
@@ -169,6 +171,50 @@ class ResearchRun {
     const t=this.metrics.tokens,max=this.config.maxTokens;if(!t||!max||this.finished||this.stopIntent||this.usageGuard)return;
     if(t.inputTokens+t.outputTokens>=max){this.usageGuard='stop';this.reason='token_budget';this.store.audit(this.id,'host','usage_guard',{action:'stop',maxTokens:max,usedTokens:t.inputTokens+t.outputTokens});void this.control('stop').catch(()=>{});}
   }
+  normalizeUsage(raw){
+    if(!raw||typeof raw!=='object')return null;
+    const num=v=>Number.isFinite(v)&&v>0?v:0;
+    return {
+      inputTokens:num(raw.inputTokens),
+      cachedInputTokens:num(raw.cachedInputTokens),
+      cacheWriteInputTokens:num(raw.cacheWriteInputTokens),
+      outputTokens:num(raw.outputTokens),
+      reasoningOutputTokens:num(raw.reasoningOutputTokens),
+    };
+  }
+  recordTokenUsage(a,turnId,raw){
+    const usage=this.normalizeUsage(raw);
+    if(!usage)return null;
+    const key=turnId?`${a.threadId}:${turnId}`:null;
+    const prev=key?this.recordedTurnUsage.get(key):null;
+    const delta=prev
+      ?{
+        inputTokens:Math.max(0,usage.inputTokens-prev.inputTokens),
+        cachedInputTokens:Math.max(0,usage.cachedInputTokens-prev.cachedInputTokens),
+        cacheWriteInputTokens:Math.max(0,usage.cacheWriteInputTokens-prev.cacheWriteInputTokens),
+        outputTokens:Math.max(0,usage.outputTokens-prev.outputTokens),
+        reasoningOutputTokens:Math.max(0,usage.reasoningOutputTokens-prev.reasoningOutputTokens),
+      }
+      :usage;
+    if(key){
+      this.recordedTurnUsage.set(key,prev?{
+        inputTokens:prev.inputTokens+delta.inputTokens,
+        cachedInputTokens:prev.cachedInputTokens+delta.cachedInputTokens,
+        cacheWriteInputTokens:prev.cacheWriteInputTokens+delta.cacheWriteInputTokens,
+        outputTokens:prev.outputTokens+delta.outputTokens,
+        reasoningOutputTokens:prev.reasoningOutputTokens+delta.reasoningOutputTokens,
+      }:usage);
+    }
+    const t=this.metrics.tokens??={inputTokens:0,cachedInputTokens:0,cacheWriteInputTokens:0,outputTokens:0,reasoningOutputTokens:0,thinkerOutputTokens:0,trackerOutputTokens:0,verifierOutputTokens:0};
+    let changed=false;
+    for(const k of ['inputTokens','cachedInputTokens','cacheWriteInputTokens','outputTokens','reasoningOutputTokens']){
+      if(delta[k]>0){t[k]+=delta[k];changed=true;}
+    }
+    if(delta.outputTokens>0){t[a.role+'OutputTokens']=(t[a.role+'OutputTokens']??0)+delta.outputTokens;changed=true;}
+    t.cacheHitPercent=t.inputTokens?Math.round(100*t.cachedInputTokens/t.inputTokens):0;
+    if(changed)this.tokenBudget();
+    return usage;
+  }
   pauseReady(){if(this.state==='pausing'&&this.actors.filter(a=>a.role==='thinker').every(a=>!a.inflight)){this.state='paused';this.persist();}}
   expected(e){return e.expectedStop===true||(e.code==='HOST_CLOSED'&&this.closing);}
   async addActor(choice,role,index){
@@ -176,7 +222,7 @@ class ResearchRun {
     const opts=role==='tracker'?{outputSchema:trackerSchema}:role==='verifier'?{outputSchema:verifierSchema}:{};
     const receipt=await this.client.thread(choice,instructions,this.store.directory,opts);
     if(this.client.hostIdentity)this.host=this.client.hostIdentity();
-    if(this.stopIntent||this.closing||this.finished){const error=new Error('Admission closed');error.expectedStop=true;throw error;}
+    if(this.stopIntent||this.closing||this.finished){await Promise.resolve(this.client.release?.(receipt.threadId)).catch(()=>{});const error=new Error('Admission closed');error.expectedStop=true;throw error;}
     const actor={...receipt,choice,role,index,round:0,done:false,pending:null,inflight:false,contextBytes:0};this.actors.push(actor);this.receipts.push({...receipt,role,thinker:role==='thinker'?index:null,epoch:this.epoch});this.store.audit(this.id,'host','thread_admitted',{...receipt,role,epoch:this.epoch});this.persist();return actor;
   }
   async boot(){
@@ -225,7 +271,7 @@ class ResearchRun {
     this.state=this.recordOnly?'draining':'running';this.persist();this.store.audit(this.id,'host','admitted',{receipts:this.receipts,account:this.client.account,recordOnly:this.recordOnly});
     if(!this.recordOnly){
       const thinking=Promise.all(this.actors.filter(a=>a.role==='thinker').map(a=>this.think(a)));
-      this.trackerBoot=Promise.resolve().then(()=>{this.client.validate(this.config.tracker);return this.addActor(this.config.tracker,'tracker',0);}).then(()=>{this.trackerReady=true;this.scheduleTracker();}).catch(e=>{if(!this.expected(e)){this.recorder={...this.recorder,status:'blocked',error:e.message,uncertain:Boolean(e.uncertain)};this.store.audit(this.id,'tracker','blocked',{error:e.message});this.persist();}});
+      this.trackerBoot=Promise.resolve().then(async()=>{await this.client.ensureHost?.(backendOf(this.config.tracker));if(this.stopIntent||this.closing||this.finished)return null;this.client.validate(this.config.tracker);return this.addActor(this.config.tracker,'tracker',0);}).then(actor=>{if(!actor)return;this.trackerReady=true;this.scheduleTracker();}).catch(e=>{if(!this.expected(e)&&!this.finished&&!this.closing&&!this.stopIntent){this.recorder={...this.recorder,status:'blocked',error:e.message,uncertain:Boolean(e.uncertain)};this.store.audit(this.id,'tracker','blocked',{error:e.message});this.persist();}});
       await thinking;
     }
     if(this.stopIntent||this.finished)return this.stopTask;
@@ -240,8 +286,18 @@ class ResearchRun {
     const a=this.actors.find(a=>a.threadId===p.threadId);
     // A compacted thread has lost verbatim history: the next prompt restates full context.
     if(a&&['item/started','item/completed'].includes(msg.method)&&p.item?.type==='contextCompaction'){if(!a.compactedSeen?.has(p.item.id)){(a.compactedSeen??=new Set()).add(p.item.id);a.compacted=true;this.metrics.compactions=(this.metrics.compactions??0)+1;this.store.audit(this.id,a.role,'compaction',{threadId:a.threadId,turnId:p.turnId??null});}}
-    // Usage can arrive after turn/completed has settled the turn; keep it rather than drop it.
-    if(a&&!a.pending&&msg.method==='thread/tokenUsage/updated'&&p.tokenUsage?.last){this.store.audit(this.id,a.role,'turn_usage',{turnId:p.turnId,usage:p.tokenUsage.last});return;}
+    // Usage can arrive after turn/completed has settled the turn (even after the actor starts a new turn);
+    // accumulate it into token/cache metrics and enforce maxTokens rather than dropping or audit-only logging.
+    if(a&&msg.method==='thread/tokenUsage/updated'&&p.tokenUsage?.last){
+      const turnId=p.turnId??p.turn?.id??null;
+      const settled=!a.pending||(turnId&&a.completedTurnIds?.has(turnId))||(turnId&&a.pending.turnId&&turnId!==a.pending.turnId);
+      if(settled){
+        const usage=this.recordTokenUsage(a,turnId,p.tokenUsage.last);
+        this.store.audit(this.id,a.role,'turn_usage',{turnId,usage:usage??p.tokenUsage.last});
+        if(!this.finished&&!this.closing)this.persist();
+        return;
+      }
+    }
     const pending=a?.pending;if(!pending)return;
     const turnId=p.turnId??p.turn?.id;if(!turnId||pending.turnId&&turnId!==pending.turnId)return;
     let b=pending.buckets.get(turnId);if(!b){if(pending.buckets.size>=4){void this.fail(new Error('Unexpected excess turn notifications'));return;}b={items:new Map(),complete:null,bytes:0};pending.buckets.set(turnId,b);}
@@ -255,6 +311,12 @@ class ResearchRun {
   }
   settle(a,b){
     const pending=a.pending;if(!pending)return;a.pending=null;
+    if(pending.turnId){
+      const seen=a.completedTurnIds??=new Set();
+      seen.add(pending.turnId);
+      if(seen.size>256)seen.delete(seen.values().next().value);
+    }
+    if(b.usage)this.recordTokenUsage(a,pending.turnId,b.usage);
     const text=[...b.items.values()].filter(i=>i.final).map(i=>i.text).join('\n\n');
     if(b.complete.status==='completed')pending.resolve({text,turnId:pending.turnId,completedAt:Date.now(),usage:b.usage??null,structured:b.complete.structured??null});
     else{const e=new Error('Turn '+b.complete.status+': '+(b.complete.error?.message??'interrupted or failed'));e.code=b.complete.status==='interrupted'?'TURN_INTERRUPTED':'TURN_FAILED';e.turnEnded=true;if(b.complete.threadClosed)e.threadClosed=true;e.expectedStop=e.code==='TURN_INTERRUPTED'&&pending.stopIntent;pending.reject(e);}
@@ -274,8 +336,7 @@ class ResearchRun {
       if(pending.stopIntent)void this.client.request('turn/interrupt',{threadId:a.threadId,turnId:r.turn.id},{timeoutMs:1200}).catch(()=>{});
       const b=pending.buckets.get(r.turn.id);if(b?.complete)this.settle(a,b);
       const result=await completion;const generated=bytes(result.text),durationMs=Date.now()-started;a.lastCompletedAt=result.completedAt;this.metrics.generatedBytes+=generated;a.contextBytes+=generated;if(a.role==='tracker')this.metrics.trackerLatencyMs=durationMs;
-      const usage=result.usage?{inputTokens:result.usage.inputTokens??0,cachedInputTokens:result.usage.cachedInputTokens??0,cacheWriteInputTokens:result.usage.cacheWriteInputTokens??0,outputTokens:result.usage.outputTokens??0,reasoningOutputTokens:result.usage.reasoningOutputTokens??0}:null;
-      if(usage){const t=this.metrics.tokens??={inputTokens:0,cachedInputTokens:0,cacheWriteInputTokens:0,outputTokens:0,reasoningOutputTokens:0,thinkerOutputTokens:0,trackerOutputTokens:0,verifierOutputTokens:0};for(const k of ['inputTokens','cachedInputTokens','cacheWriteInputTokens','outputTokens','reasoningOutputTokens'])t[k]+=usage[k];t[a.role+'OutputTokens']=(t[a.role+'OutputTokens']??0)+usage.outputTokens;t.cacheHitPercent=t.inputTokens?Math.round(100*t.cachedInputTokens/t.inputTokens):0;this.tokenBudget();}
+      const usage=this.recordTokenUsage(a,result.turnId,result.usage);
       this.store.audit(this.id,a.role,'turn_metrics',{turnId:result.turnId,submittedBytes:bytes(prompt),generatedBytes:generated,durationMs,...(usage?{usage}:{})});return result;
     }catch(e){if(a.pending===pending)a.pending=null;throw e;}
   }
@@ -323,11 +384,14 @@ class ResearchRun {
     }finally{a.done=true;a.inflight=false;this.pauseReady();this.persist();}
   }
   // A completion claim is accepted on the second consecutive claim (the first earns a review round),
-  // and never while the thinker has not seen the latest evidence. Blocked waits for evidence.
+  // and never while the thinker has not seen the latest evidence or a newly arrived contradicted verdict. Blocked waits for evidence.
   async settleClaim(a,claim,seenRevision){
     a.claims=claim==='complete'?(a.claims??0)+1:0;
-    const thinkers=this.actors.filter(x=>x.role==='thinker');this.metrics.completeClaims=Math.min(...thinkers.map(x=>x.claims??0));
-    if(this.store.packet(this.id).revision!==seenRevision){a.claims=0;a.staleShort=0;return;}
+    const thinkers=this.actors.filter(x=>x.role==='thinker');
+    const syncClaims=()=>{this.metrics.completeClaims=Math.min(...thinkers.map(x=>x.claims??0));};
+    if(this.store.packet(this.id).revision!==seenRevision){a.claims=0;a.staleShort=0;syncClaims();return;}
+    if(claim==='complete'&&this.contradictionArrived(a)){a.claims=0;a.staleShort=0;syncClaims();return;}
+    syncClaims();
     if(claim==='idle'){
       // Idle waits for input it has not seen: new evidence, tracker feedback covering another thinker's
       // unseen non-idle round, or a new contradicted/unsupported claim verification verdict.
@@ -339,6 +403,11 @@ class ResearchRun {
       a.waiting=null;a.staleShort=0;this.noteIdle();return;
     }
     if(this.config.continuous){
+      if(claim==='complete'){
+        let reopened=false;
+        for(const x of thinkers)if(this.contradictionArrived(x)){x.claims=0;reopened=true;}
+        if(reopened){syncClaims();return;}
+      }
       if(this.metrics.completeClaims>=2&&this.state==='running'&&!this.stopIntent){this.reason='objective_answered';this.store.audit(this.id,'host','answered',{claims:thinkers.map(x=>x.claims??0),action:'pause'});void this.control('pause').catch(()=>{});}
       return;
     }
@@ -350,11 +419,15 @@ class ResearchRun {
     while(!this.stopIntent&&!this.timeUp&&this.state==='running'&&this.store.packet(this.id).revision===seenRevision)await this.wait();
     if((this.stopIntent||this.timeUp)&&this.reason==='time_limit')this.reason='external_evidence_required';
   }
+  contradictionArrived(a){
+    if(!this.config.feedbackEnabled||!this.verifierEnabled)return false;
+    const seen=a.seenVerificationSequence??0;
+    return this.store.effectiveVerifications(this.id).some(v=>v.sequence>seen&&v.verdict==='contradicted');
+  }
   verificationArrived(a){
     if(!this.config.feedbackEnabled||!this.verifierEnabled)return false;
     const seen=a.seenVerificationSequence??0;
-    const latestVer=this.store.latestVerifications(this.id);
-    return latestVer.some(v=>v.sequence>seen&&(v.verdict==='contradicted'||v.verdict==='unsupported'));
+    return this.store.effectiveVerifications(this.id).some(v=>v.sequence>seen&&(v.verdict==='contradicted'||v.verdict==='unsupported'));
   }
   workArrived(a){
     if(!this.config.feedbackEnabled)return false;
@@ -376,14 +449,16 @@ class ResearchRun {
     if(!this.trackerReady||this.finished||this.stopIntent||this.closing||this.recorder.status==='blocked')return Promise.resolve();
     this.trackTask=(async()=>{
       try{do{this.trackDirty=false;await this.trackLoop();}while(this.trackDirty&&!this.stopIntent&&!this.finished&&this.recorder.status!=='blocked');}
-      catch(e){if(!this.expected(e)){this.recorder={...this.recorder,status:'blocked',error:e.message,uncertain:Boolean(e.uncertain)};this.store.audit(this.id,'tracker','blocked',{error:e.message,uncertain:Boolean(e.uncertain)});}}
-      finally{this.trackTask=null;if(!this.hasWork())this.forceRecord=false;this.persist();this.wake();if(!this.finished&&!this.stopIntent&&!this.closing&&this.recorder.status!=='blocked'&&(this.trackDirty||this.hasRecordingWork()))this.scheduleTracker();}
+      catch(e){if(!this.expected(e)&&!this.finished&&!this.closing&&!this.stopIntent){this.recorder={...this.recorder,status:'blocked',error:e.message,uncertain:Boolean(e.uncertain)};this.store.audit(this.id,'tracker','blocked',{error:e.message,uncertain:Boolean(e.uncertain)});}}
+      finally{this.trackTask=null;if(!this.finished&&!this.closing&&!this.hasWork())this.forceRecord=false;if(!this.finished&&!this.closing)this.persist();this.wake();if(!this.finished&&!this.stopIntent&&!this.closing&&this.recorder.status!=='blocked'&&(this.trackDirty||this.hasRecordingWork()))this.scheduleTracker();}
     })();return this.trackTask;
   }
   async trackLoop(){
     let tracker=this.actors.find(a=>a.role==='tracker'&&!a.retired);
     const ensureTracker=async reason=>{
       if(tracker&&!tracker.retired)return tracker;
+      await this.client.ensureHost?.(backendOf(this.config.tracker));
+      if(this.stopIntent||this.closing||this.finished)return null;
       this.client.validate(this.config.tracker);
       tracker=await this.addActor(this.config.tracker,'tracker',0);
       this.metrics.trackerRotations++;
@@ -407,7 +482,7 @@ class ResearchRun {
         if(this.stopIntent||this.closing)return;
         if(!tracker||tracker.retired){await ensureTracker('thread_rotated');if(this.stopIntent||this.closing)return;prompt=build(tracker);}
         if(tracker.contextBytes>0&&tracker.contextBytes+bytes(prompt)+TRACKER_TURN_RESERVE>Math.min(this.config.trackerContextBytes,TRACKER_THREAD_BYTES)){
-          tracker.retired=true;void Promise.resolve(this.client.release?.(tracker.threadId)).catch(()=>{});tracker=await this.addActor(this.config.tracker,'tracker',0);this.metrics.trackerRotations++;this.store.audit(this.id,'tracker','checkpoint_restart',{acceptedRevision:this.store.head(this.id).revision,inputRevision:packet.revision});if(this.stopIntent)return;prompt=build(tracker);
+          tracker.retired=true;void Promise.resolve(this.client.release?.(tracker.threadId)).catch(()=>{});await this.client.ensureHost?.(backendOf(this.config.tracker));if(this.stopIntent||this.closing||this.finished)return;this.client.validate(this.config.tracker);tracker=await this.addActor(this.config.tracker,'tracker',0);this.metrics.trackerRotations++;this.store.audit(this.id,'tracker','checkpoint_restart',{acceptedRevision:this.store.head(this.id).revision,inputRevision:packet.revision});if(this.stopIntent)return;prompt=build(tracker);
         }
         this.recorder.status='recording';this.persist();let ended=false;
         try{
@@ -434,7 +509,7 @@ class ResearchRun {
     if(!this.verifierEnabled||this.finished||this.stopIntent||this.closing||this.usageGuard)return Promise.resolve();
     this.verifyTask=(async()=>{
       try{do{this.verifyDirty=false;await this.verifyLoop();}while(this.verifyDirty&&!this.stopIntent&&!this.finished&&!this.closing&&!this.usageGuard);}
-      catch(e){if(!this.expected(e)){this.verifier={...this.verifier,status:'error',error:e.message};this.store.audit(this.id,'verifier','error',{error:e.message});}}
+      catch(e){if(!this.expected(e)&&!this.finished&&!this.closing&&!this.stopIntent){this.verifier={...this.verifier,status:'error',error:e.message};this.store.audit(this.id,'verifier','error',{error:e.message});}}
       finally{this.verifyTask=null;if(!this.finished&&!this.stopIntent&&!this.closing)this.persist();this.wake();}
     })();return this.verifyTask;
   }
@@ -498,27 +573,65 @@ class ResearchRun {
       }
       batches.push(batch);
     }
+    let consecutiveErrors=0,lastError=null;
     for(const batch of batches){
       if(this.stopIntent||this.finished||this.closing||this.usageGuard)return;
       let cap=VERIFIER_ITEM_MAX_BYTES,prompt=buildBatchPrompt(batch,cap);
       while(bytes(prompt)+VERIFIER_TURN_RESERVE>VERIFIER_THREAD_BYTES&&cap>1024){cap=Math.floor(cap/2);prompt=buildBatchPrompt(batch,cap);}
-      let verifier=this.actors.find(a=>a.role==='verifier'&&!a.retired);
-      if(verifier&&verifier.contextBytes>0&&verifier.contextBytes+bytes(prompt)+VERIFIER_TURN_RESERVE>VERIFIER_THREAD_BYTES){
-        verifier.retired=true;void Promise.resolve(this.client.release?.(verifier.threadId)).catch(()=>{});
-        verifier=null;this.metrics.verifierRotations=(this.metrics.verifierRotations??0)+1;
-        this.store.audit(this.id,'verifier','thread_rotated',{revisionSequence:rev.sequence,rotations:this.metrics.verifierRotations});
-      }
-      if(!verifier){this.client.validate(this.verifierChoice);verifier=await this.addActor(this.verifierChoice,'verifier',0);}
-      if(this.stopIntent||this.finished||this.closing||this.usageGuard)return;
-      let result;
-      try{
-        result=await this.turn(verifier,prompt,verifierSchema,{revisionSequence:rev.sequence,claimIds:batch.map(x=>x.finding.id)});
-      }catch(e){
-        if(e.threadClosed&&verifier&&!verifier.retired){verifier.retired=true;void Promise.resolve(this.client.release?.(verifier.threadId)).catch(()=>{});}
-        throw e;
+      let parsed=null,batchError=null,batchCrashed=false;
+      for(let attempt=0;attempt<2;attempt++){
+        if(this.stopIntent||this.finished||this.closing||this.usageGuard)return;
+        let verifier=this.actors.find(a=>a.role==='verifier'&&!a.retired);
+        if(verifier&&verifier.contextBytes>0&&verifier.contextBytes+bytes(prompt)+VERIFIER_TURN_RESERVE>VERIFIER_THREAD_BYTES){
+          verifier.retired=true;void Promise.resolve(this.client.release?.(verifier.threadId)).catch(()=>{});
+          verifier=null;this.metrics.verifierRotations=(this.metrics.verifierRotations??0)+1;
+          this.store.audit(this.id,'verifier','thread_rotated',{revisionSequence:rev.sequence,rotations:this.metrics.verifierRotations,reason:'context_budget'});
+        }
+        if(!verifier){
+          await this.client.ensureHost?.(backendOf(this.verifierChoice));
+          if(this.stopIntent||this.finished||this.closing||this.usageGuard)return;
+          this.client.validate(this.verifierChoice);
+          verifier=await this.addActor(this.verifierChoice,'verifier',0);
+        }
+        if(this.stopIntent||this.finished||this.closing||this.usageGuard)return;
+        try{
+          const result=await this.turn(verifier,prompt,verifierSchema,{revisionSequence:rev.sequence,claimIds:batch.map(x=>x.finding.id)});
+          if(this.finished||this.stopIntent||this.closing)return;
+          parsed=JSON.parse(result.text);
+          batchError=null;
+          consecutiveErrors=0;
+          break;
+        }catch(e){
+          if(this.expected(e))return;
+          const crashed=Boolean(e.threadClosed||verifier.retired);
+          if(crashed&&verifier&&!verifier.retired){
+            verifier.retired=true;void Promise.resolve(this.client.release?.(verifier.threadId)).catch(()=>{});
+          }
+          batchError=e;batchCrashed=crashed;
+          this.store.audit(this.id,'verifier','attempt_failed',{revisionSequence:rev.sequence,claimIds:batch.map(x=>x.finding.id),message:e.message,threadClosed:crashed,attempt:attempt+1});
+          if(crashed&&attempt===0){
+            this.metrics.verifierRotations=(this.metrics.verifierRotations??0)+1;
+            this.store.audit(this.id,'verifier','thread_rotated',{revisionSequence:rev.sequence,rotations:this.metrics.verifierRotations,reason:'thread_closed'});
+            continue;
+          }
+          break;
+        }
       }
       if(this.finished||this.stopIntent||this.closing)return;
-      const parsed=JSON.parse(result.text);
+      if(!parsed){
+        consecutiveErrors++;
+        lastError=batchError?.message||'Verifier batch failed';
+        const totalVerified=this.store.verifications(this.id,rev.sequence).length;
+        this.verifier={status:'error',error:lastError,verifiedCount:totalVerified,totalCount:findings.length,revisionSequence:rev.sequence};
+        this.store.audit(this.id,'verifier','batch_failed',{revisionSequence:rev.sequence,claimIds:batch.map(x=>x.finding.id),error:lastError,threadClosed:batchCrashed});
+        this.persist();
+        if(consecutiveErrors>=2)break;
+        if(batchCrashed){
+          this.metrics.verifierRotations=(this.metrics.verifierRotations??0)+1;
+          this.store.audit(this.id,'verifier','thread_rotated',{revisionSequence:rev.sequence,rotations:this.metrics.verifierRotations,reason:'batch_recovery'});
+        }
+        continue;
+      }
       const byId=new Map((Array.isArray(parsed?.verdicts)?parsed.verdicts:[]).map(v=>[v.claimId,v]));
       const saved=[],missing=[];
       for(const {finding:f,claimHash:h} of batch){
@@ -530,7 +643,7 @@ class ResearchRun {
       if(missing.length)this.store.audit(this.id,'verifier','missing_claims',{revisionSequence:rev.sequence,claimIds:missing});
       if(saved.length)this.store.saveVerifications(this.id,rev.sequence,saved);
       const totalVerified=this.store.verifications(this.id,rev.sequence).length;
-      this.verifier={status:totalVerified>=findings.length?'current':'partial',error:null,verifiedCount:totalVerified,totalCount:findings.length,revisionSequence:rev.sequence};
+      this.verifier={status:lastError?'error':(totalVerified>=findings.length?'current':'partial'),error:lastError,verifiedCount:totalVerified,totalCount:findings.length,revisionSequence:rev.sequence};
       this.persist();this.scheduleExport();this.wake();
     }
   }

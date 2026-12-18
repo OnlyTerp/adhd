@@ -352,7 +352,7 @@ export class OpenAICompatibleHost extends EventEmitter {
       models: this.endpoint.models.map(m => ({id: m.id, label: m.label, efforts: [...m.efforts], speeds: SPEEDS.map(s => ({...s})), contextTokens: m.contextTokens}))};
   }
   async thread(selection, instructions, cwd, {outputSchema} = {}) {
-    if (this.closed) throw new Error('OpenAI-compatible host is closed');
+    if (this.closed || this.closing) throw Object.assign(new Error('OpenAI-compatible host is closed'), {code: 'HOST_CLOSED'});
     this.validate(selection);
     const t = new OpenAIThread(this, {selection, instructions, outputSchema});
     this.threads.set(t.id, t);
