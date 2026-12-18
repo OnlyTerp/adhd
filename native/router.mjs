@@ -8,7 +8,7 @@ import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {CodexClient} from './client.mjs';
 import {ClaudeHost} from './claude.mjs';
-import {processIdentityAsync} from './identity.mjs';
+import {processIdentityAsync, sameProcess} from './identity.mjs';
 
 // Selections made before backends existed name only a model.
 export const backendOf = s => s?.backend ?? (typeof s?.modelId === 'string' && s.modelId.startsWith('claude-') ? 'claude' : 'codex');
@@ -25,7 +25,9 @@ export class HostRouter extends EventEmitter {
   constructor({cwd, env = process.env, codexFactory = o => new CodexClient(o), claudeFactory = o => new ClaudeHost(o), factories = {}} = {}) {
     super(); this.cwd = cwd; this.env = env;
     this.factories = {codex: codexFactory, claude: claudeFactory, ...factories};
-    this.hosts = new Map(); this.threads = new Map(); this.closed = false; this.unavailable = {};
+    this.hosts = new Map(); this.threads = new Map(); this.initializedBackends = new Set();
+    this.connecting = new Map(); this.retiredHosts = new Set();
+    this.closed = false; this.unavailable = {};
   }
   // Every backend this installation could offer. ACP profiles and endpoints load lazily.
   async known() {
@@ -64,6 +66,7 @@ export class HostRouter extends EventEmitter {
         await host.initialize();
         if (id === 'codex') this.codexIdentity = host.proc?.pid ? await processIdentityAsync(host.proc.pid) : null;
         this.hosts.set(id, host);
+        this.initializedBackends.add(id);
       } catch (e) {
         await host?.close?.().catch(() => {});
         if (strict) throw e;
@@ -83,12 +86,96 @@ export class HostRouter extends EventEmitter {
     if (global) host.on('disconnect', e => {
       const err = e instanceof Error ? e : new Error(String(e ?? 'Host disconnected'));
       if (backend && !err.backend) err.backend = backend;
+      const procExited = !host.proc || host.proc.exitCode !== null || host.proc.signalCode !== null;
+      if (procExited) {
+        if (err.threadClosed === undefined) err.threadClosed = true;
+        if (err.turnEnded === undefined) err.turnEnded = true;
+      }
+      if (backend && this.hosts.get(backend) === host) {
+        const priorIdentity = backend === 'codex' ? this.codexIdentity : null;
+        this.hosts.delete(backend);
+        if (backend === 'codex') this.codexIdentity = null;
+        for (const [tid, h] of this.threads) if (h === host) this.threads.delete(tid);
+        this.account = Object.fromEntries([...this.hosts].map(([id, h]) => [id, h.account]));
+        if (!this.closing && !this.closed) {
+          const record = {backend, host, identity: priorIdentity, confirmed: false, closing: null};
+          this.retiredHosts.add(record);
+          record.closing = (typeof host.close === 'function' ? Promise.resolve(host.close()) : Promise.resolve({confirmed: procExited}))
+            .then(r => {
+              const ok = r?.confirmed === true || (r === undefined && procExited);
+              record.confirmed = ok;
+              if (ok) this.retiredHosts.delete(record);
+              return {confirmed: ok};
+            }, () => { record.confirmed = false; return {confirmed: false}; });
+        }
+      }
       this.emit('disconnect', err);
     });
   }
+  async confirmRetired(record) {
+    if (record.confirmed) { this.retiredHosts.delete(record); return true; }
+    if (record.closing) await record.closing;
+    if (record.confirmed) { this.retiredHosts.delete(record); return true; }
+    if (record.identity && sameProcess(record.identity) === 'dead') {
+      record.confirmed = true; this.retiredHosts.delete(record); return true;
+    }
+    if (record.host?.proc && (record.host.proc.exitCode !== null || record.host.proc.signalCode !== null)) {
+      record.confirmed = true; this.retiredHosts.delete(record); return true;
+    }
+    if (typeof record.host?.close === 'function') {
+      const r = await Promise.resolve(record.host.close()).catch(() => ({confirmed: false}));
+      if (r?.confirmed === true) { record.confirmed = true; this.retiredHosts.delete(record); return true; }
+    }
+    return false;
+  }
+  async ensureHost(id) {
+    const routerClosed = () => Object.assign(new Error('Host router is closed'), {code: 'HOST_CLOSED'});
+    if (this.closed || this.closing) throw routerClosed();
+    const current = this.hosts.get(id);
+    if (current && !current.closed) return current;
+    if (!this.initializedBackends.has(id)) {
+      throw new Error(`Backend ${id} is unavailable` + (this.unavailable[id] ? ': ' + this.unavailable[id] : ''));
+    }
+    const inflight = this.connecting.get(id);
+    if (inflight) return inflight;
+    const task = (async () => {
+      for (const record of [...this.retiredHosts].filter(r => r.backend === id)) {
+        const ok = await this.confirmRetired(record);
+        if (!ok) throw new Error(`Prior ${id} host exit is not confirmed; refusing replacement admission.`);
+      }
+      if (this.closed || this.closing) throw routerClosed();
+      if (!this.factories[id]) await this.known();
+      const factory = this.factories[id];
+      if (!factory) throw new Error(`Unknown backend ${id}.`);
+      let host = null;
+      try {
+        host = factory({cwd: this.cwd});
+        this.wire(host, id === 'codex', id);
+        await host.initialize();
+        if (this.closed || this.closing) {
+          await host.close?.().catch(() => {});
+          throw routerClosed();
+        }
+        if (id === 'codex') this.codexIdentity = host.proc?.pid ? await processIdentityAsync(host.proc.pid) : null;
+        if (this.closed || this.closing) {
+          await host.close?.().catch(() => {});
+          throw routerClosed();
+        }
+        this.hosts.set(id, host);
+        delete this.unavailable[id];
+        this.account = Object.fromEntries([...this.hosts].map(([k, h]) => [k, h.account]));
+        return host;
+      } catch (e) {
+        await host?.close?.().catch(() => {});
+        throw e;
+      }
+    })();
+    this.connecting.set(id, task);
+    try { return await task; } finally { if (this.connecting.get(id) === task) this.connecting.delete(id); }
+  }
   hostFor(selection) {
     const id = backendOf(selection), host = this.hosts.get(id);
-    if (!host) throw new Error(`Backend ${id} is unavailable for ${selection?.modelId}` + (this.unavailable[id] ? ': ' + this.unavailable[id] : ''));
+    if (!host || host.closed) throw new Error(`Backend ${id} is unavailable for ${selection?.modelId}` + (this.unavailable[id] ? ': ' + this.unavailable[id] : ''));
     return host;
   }
   validate(selection) { return this.hostFor(selection).validate(selection); }
@@ -104,10 +191,18 @@ export class HostRouter extends EventEmitter {
       ...(Object.keys(this.unavailable).length ? {unavailable: this.unavailable} : {}), models: backends.flatMap(b => b.models)};
   }
   async thread(selection, instructions, cwd, options) {
-    const host = this.hostFor(selection);
+    const routerClosed = () => Object.assign(new Error('Host router is closed'), {code: 'HOST_CLOSED'});
+    if (this.closed || this.closing) throw routerClosed();
+    const id = backendOf(selection);
+    let host = this.hosts.get(id);
+    if (!host || host.closed) host = this.initializedBackends.has(id) ? await this.ensureHost(id) : this.hostFor(selection);
     const receipt = await host.thread(selection, instructions, cwd, options);
+    if (this.closed || this.closing || this.hosts.get(id) !== host) {
+      await host.release?.(receipt.threadId).catch(() => {});
+      throw routerClosed();
+    }
     this.threads.set(receipt.threadId, host);
-    return {...receipt, backend: backendOf(selection)};
+    return {...receipt, backend: id};
   }
   request(method, params = {}, options) {
     const host = this.threads.get(params.threadId);
@@ -117,15 +212,18 @@ export class HostRouter extends EventEmitter {
   async release(threadId) { const host = this.threads.get(threadId); this.threads.delete(threadId); await host?.release?.(threadId); }
   hostIdentity() {
     const members = [...(this.codexIdentity?.status === 'alive' ? [this.codexIdentity] : [])];
+    for (const r of this.retiredHosts) if (!r.confirmed && r.identity?.status === 'alive') members.push(r.identity);
     for (const [id, h] of this.hosts) if (id !== 'codex') members.push(...(h.identities?.() ?? []));
     return members.length === 0 ? null : members.length === 1 ? members[0] : {members};
   }
   // Free read of the ChatGPT plan's usage pools; null when no Codex host runs.
-  async rateLimits() { return this.codex ? this.codex.request('account/rateLimits/read', {}, {timeoutMs: 10000}) : null; }
+  async rateLimits() { return this.codex && !this.codex.closed ? this.codex.request('account/rateLimits/read', {}, {timeoutMs: 10000}) : null; }
   get proc() { return this.codex?.proc; }
   async close() {
     this.closing = true; this.closed = true;
     const results = await Promise.all([...this.hosts.values()].map(h => h.close()));
-    return {confirmed: results.every(r => r?.confirmed === true)};
+    if (this.connecting.size) await Promise.allSettled([...this.connecting.values()]);
+    const retiredOk = await Promise.all([...this.retiredHosts].map(r => this.confirmRetired(r)));
+    return {confirmed: results.every(r => r?.confirmed === true) && retiredOk.every(Boolean)};
   }
 }

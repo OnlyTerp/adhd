@@ -2,6 +2,7 @@ import {createServer} from 'node:http';
 import {readFileSync} from 'node:fs';
 import studioHTML from '../worker/ui.js';
 import {readSeed} from './tools.mjs';
+import {configuration as validateConfiguration} from './runtime.mjs';
 
 const script=readFileSync(new URL('./browser.js',import.meta.url),'utf8');
 // The shared view exposes an explicit native adapter; it never rewrites its DOM.
@@ -37,9 +38,18 @@ export async function serve(runtime,{port=0}={}){
       const input=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks,receivedBytes)));let result;
       if(url.pathname==='/api/tools'&&input.name==='session_status')result=runtime.status(input.arguments?.sessionId,{includeDrafts:true});
       else if(url.pathname==='/api/runtime/start'){
+        if(!input||typeof input!=='object'||Array.isArray(input))throw new Error('Invalid start payload');
+        if(input.goalFile!==undefined)throw new Error('goalFile is not allowed over HTTP; supply inline goal instead.');
+        if(input.contextFile!==undefined)throw new Error('contextFile is not allowed over HTTP; supply inline context instead.');
         const hasSessionId=input.sessionId!==undefined&&input.sessionId!==null&&input.sessionId!=='';
-        const targetId=hasSessionId?input.sessionId:runtime.store.prepare(readSeed(input));
-        result=runtime.start(targetId,input.configuration);
+        if(!hasSessionId){
+          const seed=readSeed(input,{allowFilePath:false});
+          const validated=validateConfiguration(input.configuration);
+          const targetId=runtime.store.prepare(seed);
+          result=runtime.start(targetId,validated);
+        }else{
+          result=runtime.start(input.sessionId,input.configuration);
+        }
       }
       else if(url.pathname==='/api/runtime/control')result=await runtime.control(input.sessionId,input.action,{trackerContextBytes:input.trackerContextBytes});
       else if(url.pathname==='/api/runtime/evidence'||url.pathname==='/api/runtime/evidence-upload')result=runtime.evidence(input.sessionId,input.evidence,{allowFilePath:false});
@@ -55,7 +65,7 @@ export async function serve(runtime,{port=0}={}){
       return send(200,result);
     }catch(e){send(400,{error:e.message});}
   });
-  server.requestTimeout=30000;server.headersTimeout=10000;
+  server.requestTimeout=30000;server.keepAliveTimeout=30000;server.headersTimeout=35000;
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'127.0.0.1',resolve);});
   origin=`http://127.0.0.1:${server.address().port}`;
   return {origin,url:id=>`${origin}/?session=${encodeURIComponent(id)}`,close:()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();})};

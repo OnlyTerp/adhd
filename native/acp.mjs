@@ -215,7 +215,8 @@ class AcpThread {
   }
   exited() { return this.proc.exitCode !== null || this.proc.signalCode !== null; }
   close() {
-    return new Promise(resolve => {
+    if (this.closePromise) return this.closePromise;
+    this.closePromise = new Promise(resolve => {
       if (this.exited()) { this.closed = true; resolve(true); return; }
       let force, deadline; const finish = ok => { clearTimeout(force); clearTimeout(deadline); resolve(ok); };
       this.proc.once('close', () => finish(true));
@@ -223,6 +224,7 @@ class AcpThread {
       force = setTimeout(() => killTree(this.proc), 1000);
       deadline = setTimeout(() => finish(this.exited()), 6500);
     });
+    return this.closePromise;
   }
 }
 
@@ -257,14 +259,27 @@ export class AcpHost extends EventEmitter {
       models: this.profile.models.map(m => ({id: m.id, label: m.label, efforts: ['default'], speeds: SPEEDS.map(s => ({...s}))}))};
   }
   async thread(selection, instructions, cwd, {outputSchema} = {}) {
-    if (this.closed) throw new Error('ACP host is closed');
+    const hostClosed = () => Object.assign(new Error('ACP host is closed'), {code: 'HOST_CLOSED'});
+    if (this.closed || this.closing) throw hostClosed();
     if (!this.command) throw new Error('ACP host is not initialized');
     this.validate(selection);
     const t = new AcpThread(this, {selection, instructions, cwd: cwd ?? this.cwd ?? process.cwd(), outputSchema});
     this.threads.set(t.id, t);
-    try { await t.open(); } catch (e) { this.threads.delete(t.id); throw e; }
-    if (this.closed) { await this.release(t.id); throw new Error('ACP host is closed'); }
-    t.identity = await processIdentityAsync(t.proc.pid);
+    try {
+      await t.open();
+      if (this.closed || this.closing) {
+        t.released = true; this.threads.delete(t.id); await t.close();
+        throw hostClosed();
+      }
+      t.identity = await processIdentityAsync(t.proc.pid);
+      if (this.closed || this.closing) {
+        t.released = true; this.threads.delete(t.id); await t.close();
+        throw hostClosed();
+      }
+    } catch (e) {
+      t.released = true; this.threads.delete(t.id); await t.close();
+      throw e;
+    }
     return {threadId: t.id, model: selection.modelId, modelProvider: this.profile.id, serviceTier: 'standard', reasoningEffort: 'default', environmentAccess: false,
       attestation: `ACP agent launched tool-less (summarizer); any tool call or client request fails the turn; model is requested, not attested`};
   }
