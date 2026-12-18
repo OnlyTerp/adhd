@@ -7,7 +7,8 @@
 import {spawn, spawnSync} from 'node:child_process';
 import {EventEmitter} from 'node:events';
 import {StringDecoder} from 'node:string_decoder';
-import {existsSync} from 'node:fs';
+import {accessSync, constants as fsConstants, existsSync, statSync} from 'node:fs';
+import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {processIdentityAsync} from './identity.mjs';
 import {extractJson} from './json.mjs';
@@ -36,16 +37,53 @@ export function acpEnvironment(env = process.env) {
   return out;
 }
 
+function isExecutableFile(p) {
+  try {
+    if (!statSync(p).isFile()) return false;
+    if (process.platform !== 'win32') accessSync(p, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findOnPath(command, env) {
+  const pathVal = env.PATH ?? (process.platform === 'win32' ? env.Path : undefined) ?? '';
+  const dirs = pathVal.split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    const candidates = process.platform === 'win32'
+      ? (/\.exe$/i.test(command) ? [path.join(dir, command)] : [path.join(dir, command + '.exe')])
+      : [path.join(dir, command)];
+    for (const candidate of candidates) {
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
 // Resolve a profile command to an executable spawnable with shell:false.
 export function discoverCommand(command, env = process.env) {
-  const override = env[`GOAL_LOOP_${command.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_EXE`];
-  if (override) return override;
-  if (process.platform !== 'win32') return command;
-  const found = spawnSync('where.exe', [command], {encoding: 'utf8', windowsHide: true, timeout: 4000});
-  const lines = (found.stdout || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  const exe = lines.find(l => /\.exe$/i.test(l) && existsSync(l));
-  if (exe) return exe;
-  throw new Error(`Install the ${command} CLI (no ${command}.exe on PATH) or set GOAL_LOOP_${command.toUpperCase()}_EXE.`);
+  const overrideVar = `GOAL_LOOP_${command.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_EXE`;
+  const override = env[overrideVar];
+  if (override) {
+    if (override.includes('/') || override.includes('\\')) {
+      if (isExecutableFile(override)) return override;
+      throw new Error(`${overrideVar} points to a missing or non-executable file: ${override}`);
+    }
+    const foundOverride = findOnPath(override, env);
+    if (foundOverride) return foundOverride;
+    throw new Error(`${overrideVar} command not found on PATH: ${override}`);
+  }
+  const onPath = findOnPath(command, env);
+  if (onPath) return onPath;
+  if (process.platform === 'win32' && (env.PATH ?? env.Path)) {
+    const found = spawnSync('where.exe', [command], {encoding: 'utf8', windowsHide: true, timeout: 4000, env});
+    const lines = (found.stdout || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const exe = lines.find(l => /\.exe$/i.test(l) && existsSync(l));
+    if (exe) return exe;
+    throw new Error(`Install the ${command} CLI (no ${command}.exe on PATH) or set ${overrideVar}.`);
+  }
+  throw new Error(`Install the ${command} CLI (not found on PATH) or set ${overrideVar}.`);
 }
 
 // A model asked for JSON may wrap it in a fence or a sentence, or leave LaTeX unescaped.
@@ -257,7 +295,7 @@ export class AcpHost extends EventEmitter {
   }
   async initialize() {
     const o = this.override;
-    this.command = o?.command ? {exe: o.command, prefix: o.args ?? []} : {exe: discoverCommand(this.profile.command, this.rawEnv), prefix: []};
+    this.command = o?.command ? {exe: o.command, prefix: o.args ?? []} : {exe: discoverCommand(this.profile.command, this.env), prefix: []};
     this.account = {type: `acp:${this.profile.id}`, label: this.profile.label};
     return this;
   }

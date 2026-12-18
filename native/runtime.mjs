@@ -50,7 +50,7 @@ function trackerChoice(t,thinkers){
   const backends=thinkers.map(backendOf);
   if(backends.includes('codex'))return {backend:'codex',modelId:'gpt-6.1-terra',speedId:'priority',reasoning:'max'};
   if(backends.includes('claude'))return {backend:'claude',modelId:'claude-sonnet-5-5',speedId:'standard',reasoning:'medium'};
-  return selection({...thinkers[0],reasoning:undefined},'tracker');
+  return selection(thinkers[0],'tracker');
 }
 export function configuration(input={}){
   if(input===null||typeof input!=='object'||Array.isArray(input))throw new Error('configuration must be an object');

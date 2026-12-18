@@ -267,3 +267,45 @@ test('pre-dispatch closed ACP thread tags threadClosed and turnEnded', async t =
     return /closed/.test(err.message);
   });
 });
+
+test('discoverCommand and AcpHost.initialize fail closed when executable is missing from PATH and hide uninstalled ACP from catalog', async t => {
+  const {discoverCommand} = await import('../native/acp.mjs');
+  const {HostRouter} = await import('../native/router.mjs');
+  const {OpenAICompatibleHost} = await import('../native/openai.mjs');
+  const {mkdtempSync, rmSync, writeFileSync, chmodSync} = await import('node:fs');
+
+  // 1. Missing from empty PATH -> throws clearly on all platforms (including Unix!)
+  assert.throws(() => discoverCommand('devin', {PATH: ''}), /not found on PATH|no devin\.exe/i);
+  // 2. Nonexistent GOAL_LOOP_DEVIN_EXE override -> fails closed
+  assert.throws(() => discoverCommand('devin', {PATH: '', GOAL_LOOP_DEVIN_EXE: path.join(cwd, 'definitely-missing-devin-bin')}), /missing or non-executable/i);
+  // 3. Valid GOAL_LOOP_DEVIN_EXE override -> resolves cleanly
+  assert.equal(discoverCommand('devin', {PATH: '', GOAL_LOOP_DEVIN_EXE: process.execPath}), process.execPath);
+
+  // 4. Executable present on custom PATH -> resolves cleanly
+  const binDir = mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP || tmpdir(), 'acp-bin-'));
+  t.after(() => rmSync(binDir, {recursive: true, force: true}));
+  const binName = process.platform === 'win32' ? 'fakeacpcli.exe' : 'fakeacpcli';
+  const binPath = path.join(binDir, binName);
+  writeFileSync(binPath, '#!/bin/sh\nexit 0\n');
+  if (process.platform !== 'win32') chmodSync(binPath, 0o755);
+  assert.equal(discoverCommand('fakeacpcli', {PATH: binDir}), binPath);
+
+  // 5. HostRouter catalog hides uninstalled devin and defaults to configured OpenAI endpoint instead
+  const down = () => ({on() {}, async initialize() { throw new Error('not installed'); }, async close() { return {confirmed: true}; }});
+  const oai = await new OpenAICompatibleHost({name: 'local', baseUrl: 'http://127.0.0.1:11434/v1', billing: 'local', models: [{id: 'qwen3-32b', contextTokens: 16384}]}, {fetch: async () => { throw new Error('no net'); }}).initialize();
+  const router = new HostRouter({
+    env: {PATH: ''},
+    codexFactory: down,
+    claudeFactory: down,
+    factories: {
+      devin: o => new AcpHost({...o, profile: 'devin', env: {PATH: ''}}),
+      'openai:local': () => oai
+    }
+  });
+  t.after(() => router.close());
+  await router.initialize();
+  const cat = router.catalog();
+  assert.deepEqual(cat.backends.map(b => b.id), ['openai:local'], 'uninstalled devin must not appear in catalog backends');
+  assert.ok(cat.unavailable.devin, 'uninstalled devin must be reported as unavailable');
+  assert.equal(cat.models[0].backend, 'openai:local', 'configured OpenAI backend must be first model when devin is uninstalled');
+});

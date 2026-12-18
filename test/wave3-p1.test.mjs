@@ -1477,3 +1477,43 @@ test('27929fad: checkCodexPlan rejects boot and replacement Codex rebind when ra
   assert.equal(rebindTurns,0,'rate-limited replacement Codex host must NEVER reach turn/start');
   await rt2.control(sid2,'stop');
 });
+
+// -----------------------------------------------------------------------------
+// Devin Review PR #8: Stopping during unanswered startup RPC closes initializing host immediately
+// -----------------------------------------------------------------------------
+test('27929fad: stopping during an unanswered startup RPC immediately closes initializing host and confirms exit within runtime deadline',async t=>{
+  const dir=mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP||tmpdir(),'adhd-w4-stop-init-'));
+  const store=new Store(dir);
+  let closeCalls=0,initStartedResolve;
+  const initStarted=new Promise(r=>{initStartedResolve=r;});
+  class HangingStartupCodex extends EventEmitter{
+    constructor(){super();this.closed=false;this.rejectInit=null;}
+    initialize(){
+      initStartedResolve();
+      return new Promise((_resolve,reject)=>{this.rejectInit=reject;});
+    }
+    async close(){
+      closeCalls++;
+      this.closed=true;
+      // Closing the underlying process immediately aborts the pending 20s startup RPC
+      this.rejectInit?.(Object.assign(new Error('Codex host closed during startup'),{code:'HOST_CLOSED'}));
+      return {confirmed:true};
+    }
+  }
+  const runtime=new Runtime(store,{
+    clientFactory:o=>new HostRouter({...o,codexFactory:()=>new HangingStartupCodex()})
+  });
+  const id=store.prepare({goal:'Stop cleanly during slow Codex startup RPC',context:'ctx',requestId:'w4-stop-init'});
+  t.after(async()=>{await runtime.close();store.close();rmSync(dir,{recursive:true,force:true});});
+
+  runtime.start(id,{thinkers:[{backend:'codex',modelId:'gpt-6-astra',speedId:'priority',reasoning:'max'}],maxRounds:1,maxMinutes:1});
+  await initStarted;
+  const t0=Date.now();
+  await runtime.control(id,'stop');
+  await runtime.runs.get(id).task;
+  const elapsed=Date.now()-t0;
+  const st=runtime.status(id);
+  assert.ok(elapsed<2000,'stop during hanging startup RPC must confirm immediately without waiting for 20s RPC timeout (took '+elapsed+'ms)');
+  assert.equal(st.run.termination.status,'confirmed','stopping during startup must confirm host termination so future recovery is unblocked');
+  assert.equal(closeCalls,1,'concurrent router close and initialize catch must deduplicate host.close()');
+});

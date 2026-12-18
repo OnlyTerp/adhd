@@ -758,3 +758,122 @@ test('144befca: Live Notebook unlocks ACP/OpenAI catalogs, disambiguates collidi
     assert.equal(nbBad.d.document.getElementById('start').disabled, true, 'unverified catalog must keep Start research disabled');
   } finally { nbBad.cleanup(); }
 });
+
+test('144befca (Devin Review): OpenAI high-only effort synthesizes cleanly through real HostRouter validation and per-token backends require maxTokens in Live Notebook', async t => {
+  const http = await import('node:http');
+  const {OpenAICompatibleHost} = await import('../native/openai.mjs');
+  const {HostRouter} = await import('../native/router.mjs');
+
+  // Real local SSE mock OpenAI server so real OpenAICompatibleHost + HostRouter validation, billing, thinker, and tracker all execute end-to-end!
+  const sseReply = (res, model, text) => {
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    res.write(`data: ${JSON.stringify({id: 'c', model, choices: [{index: 0, delta: {role: 'assistant', content: text}, finish_reason: null}]})}\n\n`);
+    res.write(`data: ${JSON.stringify({id: 'c', model, choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}\n\n`);
+    res.write(`data: ${JSON.stringify({id: 'c', model, choices: [], usage: {prompt_tokens: 120, completion_tokens: 40}})}\n\n`);
+    res.end('data: [DONE]\n\n');
+  };
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', c => { raw += c; });
+    req.on('end', () => {
+      const body = JSON.parse(raw);
+      const userMsg = body.messages.at(-1)?.content || '';
+      const isStructured = Boolean(body.response_format || userMsg.includes('Reply with only one JSON object'));
+      const text = isStructured
+        ? JSON.stringify({markdown: '## High-effort synthesis\n\nRecorded cleanly.', feedback: {findings: [], questions: [], nextDirections: []}})
+        : 'High-effort thinker result.\n<!-- loop:complete -->';
+      sseReply(res, body.model, text);
+    });
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => { server.closeAllConnections(); server.close(r); }));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+
+  async function mountRealOpenAINotebook(endpointSpec) {
+    const dir = mkdtempSync(path.join(process.env.GOAL_LOOP_TEST_TMP || tmpdir(), 'adhd-w4-oai-real-'));
+    const store = new Store(dir);
+    const down = () => ({on() {}, async initialize() { throw new Error('not installed'); }, async close() { return {confirmed: true}; }});
+    const runtime = new Runtime(store, {
+      clientFactory: o => new HostRouter({
+        ...o,
+        codexFactory: down,
+        claudeFactory: down,
+        factories: {
+          devin: down,
+          ['openai:' + endpointSpec.name]: () => new OpenAICompatibleHost(endpointSpec, {env: {TEST_OAI_KEY: 'sk-test-123'}})
+        }
+      })
+    });
+    const sessionId = store.prepare({goal: 'Verify real OpenAI synthesis and per-token budget gating', requestId: 'req-real-oai-' + Math.random()});
+    const web = await serve(runtime);
+    t.after(async () => { await web.close(); await runtime.close(); store.close(); rmSync(dir, {recursive: true, force: true}); });
+
+    const d = createMiniDom();
+    const w = {};
+    const ctx = {
+      ...d.base, parent: w, window: w,
+      location: {href: web.url(sessionId), hash: '', pathname: '/', search: '?session=' + sessionId},
+      fetch: (pathUrl, options = {}) => fetch(web.origin + pathUrl, {...options, headers: {...options.headers, origin: web.origin}}),
+      formBanner: () => {}, formToast: () => {}, formShowPane: () => {},
+      renderResearchMarkdown: (el, md) => { el.textContent = md; },
+      marked: {parse: s => s}, DOMPurify: {sanitize: s => s}, renderMathInElement: () => {}, renderVisualBlocks: () => {}
+    };
+    vm.runInNewContext(rendererSource + '\n' + studioSource + '\n' + browserSource, ctx);
+    for (let i = 0; i < 30; i++) await new Promise(r => setImmediate(r));
+    const cleanup = () => { for (const fn of d.listeners.pagehide || []) fn(); };
+    return {d, runtime, store, sessionId, cleanup};
+  }
+
+  // 1. Model with efforts: ['high'] (NO 'default'!) -> BOTH thinker AND fallback tracker validate and synthesize!
+  const nbHigh = await mountRealOpenAINotebook({
+    name: 'localhigh', baseUrl, billing: 'local',
+    models: [{id: 'reasoner-high', label: 'Reasoner High', contextTokens: 16384, efforts: ['high']}]
+  });
+  try {
+    assert.equal(nbHigh.d.document.getElementById('start').disabled, false, 'local high-only model enables Start research');
+    nbHigh.d.document.getElementById('native-rounds').value = '1';
+    nbHigh.d.document.getElementById('native-minutes').value = '1';
+    await nbHigh.d.document.getElementById('start').onclick();
+    for (let i = 0; i < 40 && !nbHigh.runtime.runs.get(nbHigh.sessionId); i++) await new Promise(r => setImmediate(r));
+    await nbHigh.runtime.runs.get(nbHigh.sessionId).task;
+    const st = nbHigh.runtime.status(nbHigh.sessionId);
+    assert.equal(st.run.config.thinkers[0].reasoning, 'high');
+    assert.equal(st.run.config.tracker.reasoning, 'high', 'fallback tracker must preserve high effort instead of unsupported default');
+    assert.equal(st.run.recorder.status, 'current', 'real OpenAI tracker must validate and record published rounds');
+    assert.equal(st.run.recordedCount, 1);
+    assert.match(nbHigh.store.document(nbHigh.sessionId), /High-effort synthesis/);
+  } finally { nbHigh.cleanup(); }
+
+  // 2. Metered per-token endpoint -> fails closed without maxTokens (and with <10000), enables and succeeds once maxTokens >= 10000 is set!
+  const nbMetered = await mountRealOpenAINotebook({
+    name: 'metered', baseUrl, billing: 'per-token', apiKeyEnv: 'TEST_OAI_KEY',
+    models: [{id: 'metered-high', label: 'Metered High', contextTokens: 16384, efforts: ['low', 'high']}]
+  });
+  try {
+    const startBtn = nbMetered.d.document.getElementById('start');
+    const budgetInput = nbMetered.d.document.getElementById('native-max-tokens');
+    const budgetNote = nbMetered.d.document.getElementById('native-tokens-note');
+    assert.equal(startBtn.disabled, true, 'per-token backend without maxTokens must keep Start research disabled');
+    assert.equal(budgetNote.hidden, false);
+    assert.match(budgetNote.textContent, /per token|token budget/i);
+
+    // Invalid budget (<10000) stays disabled
+    budgetInput.value = '500';
+    budgetInput.oninput();
+    assert.equal(startBtn.disabled, true, 'token budget below 10000 must keep Start research disabled');
+
+    // Valid budget (>=10000) enables Start research and completes run cleanly under real per-token runtime enforcement!
+    budgetInput.value = '50000';
+    budgetInput.oninput();
+    assert.equal(startBtn.disabled, false, 'valid maxTokens >= 10000 must enable Start research for per-token backend');
+    nbMetered.d.document.getElementById('native-rounds').value = '1';
+    nbMetered.d.document.getElementById('native-minutes').value = '1';
+    await startBtn.onclick();
+    for (let i = 0; i < 40 && !nbMetered.runtime.runs.get(nbMetered.sessionId); i++) await new Promise(r => setImmediate(r));
+    await nbMetered.runtime.runs.get(nbMetered.sessionId).task;
+    const st = nbMetered.runtime.status(nbMetered.sessionId);
+    assert.equal(st.run.config.maxTokens, 50000);
+    assert.equal(st.run.error, null, 'per-token run with maxTokens submitted by Live Notebook must succeed without admission error');
+    assert.equal(st.run.recorder.status, 'current');
+  } finally { nbMetered.cleanup(); }
+});
