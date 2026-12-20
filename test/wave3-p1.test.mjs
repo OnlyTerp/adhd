@@ -1359,8 +1359,8 @@ test('27929fad: Runtime rejects start, recover_recording, evidence, and catalog 
   const mcpPath=fileURLToPath(new URL('../native/mcp.mjs',import.meta.url));
   const {readFileSync}=await import('node:fs');
   const mcpSrc=readFileSync(mcpPath,'utf8');
-  const closeFn=mcpSrc.slice(mcpSrc.indexOf('async function close()'));
-  assert.ok(closeFn.indexOf('web.close()')<closeFn.indexOf('requests')&&closeFn.indexOf('requests')<closeFn.indexOf('runtime.close()')&&closeFn.indexOf('runtime.close()')<closeFn.indexOf('store.close()'),'mcp.mjs close() must execute web.close -> drain requests -> runtime.close -> store.close');
+  const closeFn=mcpSrc.slice(mcpSrc.indexOf('function close()'));
+  assert.ok(closeFn.indexOf('activeRuntime.close()')<closeFn.indexOf('Promise.allSettled')&&closeFn.indexOf('activeWeb.close()')<closeFn.indexOf('Promise.allSettled')&&closeFn.indexOf('Promise.allSettled')<closeFn.indexOf('activeStore.close()'),'mcp.mjs close() must initiate runtime.close and web.close before draining requests, and close SQLite last');
 
   const cp=spawn(process.execPath,[mcpPath],{env:{...process.env,GOAL_LOOP_DATA:mcpDir},windowsHide:true,stdio:['pipe','pipe','pipe']});
   let stderr='';cp.stderr.on('data',c=>{stderr+=c.toString('utf8');});

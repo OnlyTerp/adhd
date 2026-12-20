@@ -78,16 +78,52 @@ export function planUsage(limits){
   return {usedPercent:used,exhausted:used>=100||limits.ordinaryUsageAllowed===false||Boolean(limits.rateLimitReachedType)||all.some(l=>Boolean(l.rateLimitReachedType))};
 }
 export class Runtime {
-  constructor(store,{clientFactory=options=>new HostRouter(options),now=Date.now}={}){this.store=store;this.runs=new Map();this.clientFactory=clientFactory;this.now=now;this.closing=false;this.closed=false;this.closePromise=null;this.catalogClients=new Set();store.recover();}
+  constructor(store,{clientFactory=options=>new HostRouter(options),now=Date.now}={}){this.store=store;this.runs=new Map();this.clientFactory=clientFactory;this.now=now;this.closing=false;this.closed=false;this.closePromise=null;this.closeController=new AbortController();this.catalogClients=new Set();this.catalogCloses=new WeakMap();store.recover();}
   ensureOpen(){if(this.closing||this.closed)throw Object.assign(new Error('Runtime is closed'),{code:'RUNTIME_CLOSED'});}
+  raceClose(promise){
+    const p=Promise.resolve(promise);
+    if(this.closing||this.closed){p.catch(()=>{});return Promise.reject(Object.assign(new Error('Runtime is closed'),{code:'RUNTIME_CLOSED'}));}
+    p.catch(()=>{});
+    let onAbort;
+    return Promise.race([
+      p,
+      new Promise((_,reject)=>{
+        onAbort=()=>reject(Object.assign(new Error('Runtime is closed'),{code:'RUNTIME_CLOSED'}));
+        this.closeController.signal.addEventListener('abort',onAbort,{once:true});
+      })
+    ]).finally(()=>{if(onAbort)this.closeController.signal.removeEventListener('abort',onAbort);});
+  }
+  closeCatalogClient(c){
+    if(!c||typeof c.close!=='function')return Promise.resolve();
+    let p=this.catalogCloses.get(c);
+    if(!p){p=waitBounded(Promise.resolve().then(()=>c.close()).catch(()=>{}),7000,null);this.catalogCloses.set(c,p);}
+    return p;
+  }
   // The Codex plan meter is a free read; a spent plan is shown so callers pick another backend.
-  async catalog(){this.ensureOpen();const c=this.clientFactory({cwd:this.store.directory});this.catalogClients.add(c);try{await c.initialize();this.ensureOpen();const cat=c.catalog(),usage=planUsage(await c.rateLimits?.().catch(()=>null));this.ensureOpen();
-    if(usage)for(const b of cat.backends??[])if(b.id==='codex')b.usage=usage;return cat;}finally{this.catalogClients.delete(c);await c.close?.();}}
+  async catalog(){
+    this.ensureOpen();
+    const c=this.clientFactory({cwd:this.store.directory});
+    this.catalogClients.add(c);
+    try{
+      await this.raceClose(c.initialize());
+      this.ensureOpen();
+      const cat=await this.raceClose(c.catalog());
+      this.ensureOpen();
+      const rawLimits=typeof c.rateLimits==='function'?await this.raceClose(c.rateLimits()).catch(e=>{if(e?.code==='RUNTIME_CLOSED')throw e;return null;}):null;
+      const usage=planUsage(rawLimits);
+      this.ensureOpen();
+      if(usage)for(const b of cat.backends??[])if(b.id==='codex')b.usage=usage;
+      return cat;
+    }finally{
+      this.catalogClients.delete(c);
+      await this.closeCatalogClient(c);
+    }
+  }
   ownedRun(id){const r=this.runs.get(id),saved=r?this.store.run(id):null;return r&&saved?.owner_token===this.store.instance&&saved.epoch===r.epoch?r:undefined;}
   start(id,input){this.ensureOpen();const config=configuration(input);if(!this.store.reserve(id,config))return this.status(id);const run=new ResearchRun(this,id,config);this.runs.set(id,run);run.task=run.boot().catch(e=>run.fail(e));return this.status(id);}
   status(id,options){const s=this.store.snapshot(id,options),r=this.runs.get(id);if(r&&s.run?.controllerInstance===this.store.instance&&s.run.epoch===r.epoch){const d=r.detail();if(!options?.includeDrafts)delete d.drafts;d.receiptCount=d.receipts.length;d.receipts=d.receipts.slice(-8);s.run={...s.run,...d,state:r.state};}return s;}
-  evidence(id,input,options={}){this.ensureOpen();const receipt=this.store.submitEvidence(id,input,options);const r=this.ownedRun(id);if(r){r.wake();r.scheduleExport();}else this.store.export(id);
-    if(r&&!receipt.replayed&&!r.finished&&!r.stopIntent&&['paused','pausing'].includes(r.state)&&r.reason==='objective_answered'){void r.control('resume').catch(()=>{});r.store.audit(id,'controller','resumed_for_evidence',{evidenceId:receipt.evidenceId});return {...receipt,notice:'The run was paused because the thinkers had answered the objective; it has resumed so they can check this evidence.'};}
+  evidence(id,input,options={}){this.ensureOpen();const receipt=this.store.submitEvidence(id,input,options);const r=this.ownedRun(id);if(r){if(!receipt.replayed)r.onNewEvidence();r.wake();r.scheduleExport();}else this.store.export(id);
+    if(r&&!receipt.replayed&&!r.finished&&!r.stopIntent&&['paused','pausing'].includes(r.state)&&r.reason==='objective_answered'){void r.control('resume').catch(e=>{r.store.audit(id,'controller','resume_blocked',{reason:'evidence',error:e.message});});r.store.audit(id,'controller','resumed_for_evidence',{evidenceId:receipt.evidenceId});return {...receipt,notice:'The run was paused because the thinkers had answered the objective; it has resumed so they can check this evidence.'};}
     if(r&&!r.finished&&!r.stopIntent&&['paused','pausing'].includes(r.state))return {...receipt,notice:'The run is paused; the thinkers will read this evidence when it is resumed.'};
     return r&&!r.finished&&!r.stopIntent&&r.actors?.some(a=>a.role==='thinker'&&!a.done)?receipt:{...receipt,notice:'No thinker is running, so no round will read this evidence. It is kept in the record; start a new run to use it.'};}
   async control(id,action,options={}){
@@ -107,9 +143,11 @@ export class Runtime {
   close(){
     if(this.closePromise)return this.closePromise;
     this.closing=true;
+    const catalogs=[...this.catalogClients];
+    this.closeController.abort(Object.assign(new Error('Runtime is closed'),{code:'RUNTIME_CLOSED'}));
     this.closePromise=(async()=>{
       const stopRuns=Promise.allSettled([...this.runs.values()].filter(r=>this.ownedRun(r.id)===r).map(async r=>{await r.control('stop');r.flushExport();}));
-      const closeCatalogs=Promise.allSettled([...this.catalogClients].map(c=>Promise.resolve(c.close?.()).catch(()=>{})));
+      const closeCatalogs=Promise.allSettled(catalogs.map(c=>this.closeCatalogClient(c)));
       await Promise.allSettled([stopRuns,closeCatalogs]);
       this.closed=true;
     })();
@@ -166,25 +204,30 @@ class ResearchRun {
   // Codex reports plan usage per limit ID; updates are sparse, so merge them.
   // At 100% Codex silently continues on purchased credits (one Astra round cost ~$90 on 2026-11-16);
   // Claude reports paid extra usage as overage. Either stops the run unless allowCredits is true.
-  usageWindow(limits){
+  usageWindow(limits,{applyGuard=true}={}){
     if(!limits)return null;
     this.limits??={};const key=limits.limitId??'codex',prev=this.limits[key]??{};
-    this.limits[key]={...prev,...Object.fromEntries(Object.entries(limits).filter(([,v])=>v!==null&&v!==undefined))};
+    const next={...prev};
+    for(const [k,v] of Object.entries(limits)){
+      if(v!==null&&v!==undefined)next[k]=v;
+      else if(k==='rateLimitReachedType'&&v===null)delete next[k];
+    }
+    this.limits[key]=next;
     const all=Object.values(this.limits),used=Math.max(0,...all.flatMap(l=>[l.primary?.usedPercent??0,l.secondary?.usedPercent??0]));
-    const exhausted=used>=100||all.some(l=>l.rateLimitReachedType);
+    const exhausted=used>=100||all.some(l=>Boolean(l.rateLimitReachedType));
     this.metrics.usagePercent=used;
-    if(this.finished||this.stopIntent||this.usageGuard)return used;
+    if(!applyGuard||this.finished||this.stopIntent||this.usageGuard==='stop')return used;
     if(exhausted&&!this.config.allowCredits){
       this.usageGuard='stop';this.reason='usage_limit_reached';this.store.audit(this.id,'host','usage_guard',{usedPercent:used,action:'stop',limitIds:Object.keys(this.limits)});
       void this.control('stop').catch(()=>{});
-    }else if(this.config.continuous&&this.config.maxUsagePercent<100&&used>=this.config.maxUsagePercent&&this.state==='running'){
+    }else if(!this.usageGuard&&this.config.continuous&&this.config.maxUsagePercent<100&&used>=this.config.maxUsagePercent&&this.state==='running'){
       this.usageGuard='pause';this.reason='usage_limit_guard';this.store.audit(this.id,'host','usage_guard',{usedPercent:used,action:'pause',maxUsagePercent:this.config.maxUsagePercent});
       void this.control('pause').catch(()=>{});
     }
     return used;
   }
   tokenBudget(){
-    const t=this.metrics.tokens,max=this.config.maxTokens;if(!t||!max||this.finished||this.stopIntent||this.usageGuard)return;
+    const t=this.metrics.tokens,max=this.config.maxTokens;if(!t||!max||this.finished||this.stopIntent||this.usageGuard==='stop')return;
     if(t.inputTokens+t.outputTokens>=max){this.usageGuard='stop';this.reason='token_budget';this.store.audit(this.id,'host','usage_guard',{action:'stop',maxTokens:max,usedTokens:t.inputTokens+t.outputTokens});void this.control('stop').catch(()=>{});}
   }
   normalizeUsage(raw){
@@ -231,23 +274,30 @@ class ResearchRun {
     if(changed)this.tokenBudget();
     return usage;
   }
-  async checkCodexPlan(forRecovery=false){
+  async checkCodexPlan(forRecovery=false,{forResume=false}={}){
     if(typeof this.client?.rateLimits!=='function')return;
-    const readLimits=()=>this.client.rateLimits?.().catch(()=>null);
-    let limits=await readLimits();if(!limits)limits=await readLimits();
+    const readLimits=()=>this.runtime.raceClose(this.client.rateLimits()).catch(e=>{if(e?.code==='RUNTIME_CLOSED')throw e;return null;});
+    let limits=await readLimits();
+    if(!limits&&!this.stopIntent&&!this.closing&&!this.finished)limits=await readLimits();
+    if(this.stopIntent||this.closing||this.finished)return;
     if(!limits&&!this.config.allowCredits)throw new Error('Could not read Codex plan usage, so ADHD cannot confirm the run will not spend purchased credits. Try again, choose another backend, or set allowCredits.');
     if(limits){
-      const prevGuard=this.usageGuard;
-      this.usageGuard='boot';
-      const byId=Object.values(limits.rateLimitsByLimitId??{}).filter(Boolean);
-      for(const l of byId)this.usageWindow(l);
-      if(!byId.length&&limits.rateLimits)this.usageWindow(limits.rateLimits);
-      this.usageGuard=prevGuard;
-      const used=this.metrics.usagePercent??0;
+      const nextLimits={};
+      for(const [k,v] of Object.entries(this.limits??{}))if(k.startsWith('claude:'))nextLimits[k]=v;
+      this.limits=nextLimits;
+      const byEntries=Object.entries(limits.rateLimitsByLimitId??{}).filter(([,v])=>Boolean(v));
+      for(const [limitKey,l] of byEntries)this.usageWindow(l.limitId?l:{...l,limitId:limitKey},{applyGuard:false});
+      if(!byEntries.length&&limits.rateLimits)this.usageWindow(limits.rateLimits,{applyGuard:false});
       const plan=planUsage(limits);
-      const mergedExhausted=Object.values(this.limits??{}).some(l=>Boolean(l?.rateLimitReachedType));
-      if(!this.config.allowCredits&&(plan?.exhausted||used>=100||limits.ordinaryUsageAllowed===false||mergedExhausted))throw new Error('Codex usage limit reached ('+used+'%). ADHD does not spend purchased credits unless allowCredits is true. Choose a thinker and tracker on another backend from goal_loop_catalog.');
-      if(!forRecovery&&this.config.continuous&&used>=this.config.maxUsagePercent)throw new Error('Codex usage is at '+used+'%, at or above maxUsagePercent '+this.config.maxUsagePercent+'. Raise it to start a continuous run.');
+      const codexUsed=plan?.usedPercent??0;
+      const allUsed=Math.max(0,...Object.values(this.limits).flatMap(l=>[l.primary?.usedPercent??0,l.secondary?.usedPercent??0]));
+      this.metrics.usagePercent=allUsed;
+      if(!this.config.allowCredits&&(plan?.exhausted||codexUsed>=100||limits.ordinaryUsageAllowed===false))throw new Error('Codex usage limit reached ('+codexUsed+'%). ADHD does not spend purchased credits unless allowCredits is true. Choose a thinker and tracker on another backend from goal_loop_catalog.');
+      if(!forRecovery&&this.config.continuous&&this.config.maxUsagePercent<100&&codexUsed>=this.config.maxUsagePercent){
+        throw new Error(forResume
+          ? 'Codex usage is at '+codexUsed+'%, at or above maxUsagePercent '+this.config.maxUsagePercent+'. Wait for plan headroom to recover before resuming.'
+          : 'Codex usage is at '+codexUsed+'%, at or above maxUsagePercent '+this.config.maxUsagePercent+'. Raise it to start a continuous run.');
+      }
     }
   }
   async ensureBackend(choice){
@@ -265,6 +315,40 @@ class ResearchRun {
     }
   }
   pauseReady(){if(this.state==='pausing'&&this.actors.filter(a=>a.role==='thinker').every(a=>!a.inflight)){this.state='paused';this.persist();}}
+  resetCompletionClaims(){
+    for(const a of this.actors)if(a.role==='thinker'){a.claims=0;a.staleShort=0;}
+    this.metrics.completeClaims=0;
+  }
+  onNewEvidence(){
+    if(this.finished||this.stopIntent||this.closing)return;
+    this.resetCompletionClaims();
+    this.persist();
+  }
+  bootTracker(){
+    if(this.trackerBootTask)return this.trackerBootTask;
+    const task=(async()=>{
+      try{
+        await this.ensureBackend(this.config.tracker);
+        if(this.stopIntent||this.closing||this.finished)return null;
+        this.client.validate(this.config.tracker);
+        const actor=await this.addActor(this.config.tracker,'tracker',0);
+        this.trackerReady=true;
+        this.scheduleTracker();
+        return actor;
+      }catch(e){
+        if(!this.expected(e)&&!this.finished&&!this.closing&&!this.stopIntent){
+          this.recorder={...this.recorder,status:'blocked',error:e.message,uncertain:Boolean(e.uncertain)};
+          this.store.audit(this.id,'tracker','blocked',{error:e.message});
+          this.persist();
+        }
+        return null;
+      }finally{
+        if(this.trackerBootTask===task)this.trackerBootTask=null;
+      }
+    })();
+    this.trackerBootTask=task;
+    return task;
+  }
   expected(e){return e.expectedStop===true||(e.code==='HOST_CLOSED'&&this.closing);}
   async addActor(choice,role,index){
     const instructions=role==='tracker'?trackerInstructions:role==='verifier'?verifierInstructions:thinkerInstructions;
@@ -277,7 +361,7 @@ class ResearchRun {
   async boot(){
     this.client=this.runtime.clientFactory({cwd:this.store.directory});
     this.client.on('notification',m=>this.notification(m));
-    this.client.on('forbiddenRequest',()=>{this.toolCalls++;void this.fail(new Error('A research worker attempted a host tool request.'));});
+    this.client.on('forbiddenRequest',m=>{this.toolCalls++;void this.fail(new Error(m?.message||'A research worker attempted a host tool request.'));});
     this.client.on('disconnect',e=>{
       if(this.closing)e.code='HOST_CLOSED';
       const disconnectedBackend=e?.backend??null;
@@ -314,12 +398,12 @@ class ResearchRun {
     if(this.stopIntent)return this.stopTask;
     this.state=this.recordOnly?'draining':'running';this.persist();this.store.audit(this.id,'host','admitted',{receipts:this.receipts,account:this.client.account,recordOnly:this.recordOnly});
     if(!this.recordOnly){
-      this.trackerBoot=Promise.resolve().then(async()=>{await this.ensureBackend(this.config.tracker);if(this.stopIntent||this.closing||this.finished)return null;this.client.validate(this.config.tracker);return this.addActor(this.config.tracker,'tracker',0);}).then(actor=>{if(!actor)return;this.trackerReady=true;this.scheduleTracker();}).catch(e=>{if(!this.expected(e)&&!this.finished&&!this.closing&&!this.stopIntent){this.recorder={...this.recorder,status:'blocked',error:e.message,uncertain:Boolean(e.uncertain)};this.store.audit(this.id,'tracker','blocked',{error:e.message});this.persist();}});
+      this.trackerBoot=this.bootTracker();
       for(;;){
         await Promise.all(this.actors.filter(a=>a.role==='thinker'&&!a.done).map(a=>this.think(a)));
         if(this.stopIntent||this.finished)return this.stopTask;
         this.outcome=['round_limit','time_limit'].includes(this.reason)?'limited':this.reason==='external_evidence_required'?'blocked':'completed';
-        this.state='draining';this.persist();await this.trackerBoot;await this.track();
+        this.state='draining';this.persist();await (this.trackerBootTask??this.trackerBoot);await this.track();
         if(!this.stopIntent&&!this.finished&&!this.usageGuard&&this.verifierEnabled)await this.verify().catch(()=>{});
         if(this.stopIntent||this.finished||this.usageGuard||this.timeUp||this.outcome!=='completed')break;
         const maxR=this.config.maxRounds??Infinity;
@@ -461,8 +545,14 @@ class ResearchRun {
     }
     if(this.config.continuous){
       if(claim==='complete'){
+        const currentRevision=this.store.packet(this.id).revision;
         let reopened=false;
-        for(const x of thinkers)if(this.contradictionArrived(x)){x.claims=0;reopened=true;}
+        for(const x of thinkers){
+          if(this.contradictionArrived(x)||x.seenPacketRevision!==currentRevision){
+            if((x.claims??0)>0){x.claims=0;x.staleShort=0;}
+            reopened=true;
+          }
+        }
         if(reopened){syncClaims();return;}
       }
       if(this.metrics.completeClaims>=2&&this.state==='running'&&!this.stopIntent){this.reason='objective_answered';this.store.audit(this.id,'host','answered',{claims:thinkers.map(x=>x.claims??0),action:'pause'});void this.control('pause').catch(()=>{});}
@@ -548,7 +638,7 @@ class ResearchRun {
           const parsed=JSON.parse(result.text);if(!parsed.feedback)throw new Error('Missing feedback ledger');const {feedback:ledger,clamped}=clampFeedback(parsed.feedback);if(clamped)this.store.audit(this.id,'tracker','ledger_clamped',clamped);const cited=this.store.pruneCitations(this.id,through,packet.revision,parsed.markdown,ledger);if(cited.dropped.length)this.store.audit(this.id,'tracker','citations_dropped',{count:cited.dropped.length,ids:cited.dropped.slice(0,20)});this.store.record(this.id,through,cited.markdown,cited.feedback,packet.revision,{exportNow:false});tracker.primed=true;tracker.reanchor=Boolean(result.structured?.repaired);tracker.compacted=false;tracker.seenPacketRevision=packet.revision;this.scheduleExport();
           this.recorder={...this.recorder,status:'current',error:null,uncertain:false};this.persist();this.wake();this.scheduleVerifier();break;
         }catch(e){
-          if(this.expected(e))return;
+          if(this.expected(e)||this.stopIntent||this.closing||this.finished)return;
           if(!ended&&!e.turnEnded)e.uncertain=true;
           if(e.threadClosed&&tracker&&!tracker.retired){tracker.retired=true;void Promise.resolve(this.client.release?.(tracker.threadId)).catch(()=>{});}
           this.recorder.error=e.message;this.store.audit(this.id,'tracker','attempt_failed',{message:e.message,knownEnded:ended||Boolean(e.turnEnded),threadClosed:Boolean(e.threadClosed),attempt:attempts+1});
@@ -673,7 +763,7 @@ class ResearchRun {
           consecutiveErrors=0;
           break;
         }catch(e){
-          if(this.expected(e))return;
+          if(this.expected(e)||this.stopIntent||this.closing||this.finished)return;
           const crashed=Boolean(e.threadClosed||verifier.retired);
           if(crashed&&verifier&&!verifier.retired){
             verifier.retired=true;void Promise.resolve(this.client.release?.(verifier.threadId)).catch(()=>{});
@@ -718,13 +808,66 @@ class ResearchRun {
       this.persist();this.scheduleExport();this.wake();
     }
   }
+  async resume(){
+    if(this.finished||this.stopIntent||this.closing||this.usageGuard==='stop')throw new Error('Run is stopping or finished');
+    if(!['paused','pausing'].includes(this.state))throw new Error('Only a paused loop can resume');
+    const tok=this.metrics.tokens,maxTok=this.config.maxTokens;
+    if(tok&&maxTok&&tok.inputTokens+tok.outputTokens>=maxTok){
+      this.tokenBudget();
+      throw new Error(`Token budget reached (${tok.inputTokens+tok.outputTokens} >= ${maxTok}); cannot resume.`);
+    }
+    const wasUsagePause=this.usageGuard==='pause'||this.reason==='usage_limit_guard';
+    const wasObjectiveAnswered=this.reason==='objective_answered'||(this.metrics.completeClaims??0)>=2;
+    const choices=[...(this.recordOnly?[]:this.config.thinkers),this.config.tracker,...(this.verifierEnabled&&this.verifierChoice?[this.verifierChoice]:[])];
+    const usesCodex=typeof this.client?.rateLimits==='function'&&choices.some(c=>backendOf(c)==='codex');
+    const codexConnected=!('codex' in (this.client??{}))||Boolean(this.client.codex&&!this.client.codex.closed);
+    const thinkersUseCodex=this.config.thinkers.some(c=>backendOf(c)==='codex');
+    let checkedCodex=false;
+    if(usesCodex&&(codexConnected||thinkersUseCodex||wasUsagePause)){
+      await this.checkCodexPlan(false,{forResume:true});
+      checkedCodex=true;
+    }
+    if(this.finished||this.stopIntent||this.closing||this.usageGuard==='stop')throw new Error('Run is stopping or finished');
+    if(!['paused','pausing'].includes(this.state))return;
+    if(wasUsagePause){
+      if(this.usageGuard==='pause')this.usageGuard=null;
+      if(this.reason==='usage_limit_guard')this.reason=null;
+      if(checkedCodex){
+        for(const k of Object.keys(this.limits??{}))if(k.startsWith('claude:'))delete this.limits[k];
+        const remaining=Object.values(this.limits??{});
+        this.metrics.usagePercent=remaining.length?Math.max(0,...remaining.flatMap(l=>[l.primary?.usedPercent??0,l.secondary?.usedPercent??0])):0;
+      }else{
+        this.limits={};
+        delete this.metrics.usagePercent;
+      }
+    }
+    if(wasObjectiveAnswered){
+      if(this.reason==='objective_answered')this.reason=null;
+      this.resetCompletionClaims();
+    }
+    this.state='running';
+    this.persist();
+    this.wake();
+    if(wasUsagePause&&this.verifierEnabled&&this.store.latest(this.id))this.scheduleVerifier();
+  }
   async control(action){
     if(action==='pause'){if(this.state!=='running')throw new Error('Only a running loop can pause');this.state='pausing';this.pauseReady();this.persist();return;}
-    if(action==='resume'){if(!['paused','pausing'].includes(this.state))throw new Error('Only a paused loop can resume');if(this.reason==='objective_answered')this.reason=null;this.state='running';this.persist();this.wake();return;}
+    if(action==='resume'){
+      if(!['paused','pausing'].includes(this.state))throw new Error('Only a paused loop can resume');
+      if(this.resumeTask)return this.resumeTask;
+      const task=this.resume().finally(()=>{if(this.resumeTask===task)this.resumeTask=null;});
+      this.resumeTask=task;
+      return task;
+    }
     if(action==='recover_recording'){
       if(this.closing)throw new Error('Host shutdown is still in progress; recording recovery is blocked');
       if(this.recorder.uncertain||this.actors.some(a=>a.role==='tracker'&&a.pending))throw new Error('Recorder outcome is unresolved; stop and confirm host termination first');
-      this.recorder.status='waiting';this.recorder.error=null;this.forceRecord=true;void this.track();return;
+      if(this.trackerBootTask)await this.trackerBootTask;
+      if(this.closing||this.finished||this.stopIntent)throw new Error('Host shutdown is still in progress; recording recovery is blocked');
+      if(this.recorder.uncertain||this.actors.some(a=>a.role==='tracker'&&a.pending))throw new Error('Recorder outcome is unresolved; stop and confirm host termination first');
+      this.recorder={...this.recorder,status:'waiting',error:null,uncertain:false};this.forceRecord=true;this.persist();
+      if(!this.trackerReady){const actor=await this.bootTracker();if(!actor)return;}
+      void this.track();return;
     }
     if(action!=='stop')throw new Error('Unknown control');
     if(this.finished)return;if(this.stopTask)return this.stopTask;
@@ -742,7 +885,7 @@ class ResearchRun {
     if(this.closeTask)return this.closeTask;this.closing=true;
     this.closeTask=(async()=>{const result=this.client?await waitBounded(this.client.close(),7000,{confirmed:false}):{confirmed:true};const confirmed=result?.confirmed===true||(result===undefined&&this.client?.closed===true);this.termination={status:confirmed?'confirmed':'unknown',basis:confirmed?'owned local host exit observed':'local host exit could not be confirmed'};if(confirmed){for(const a of this.actors){if(a.pending){const e=new Error('Owned host closed');e.code='HOST_CLOSED';a.pending.reject(e);a.pending=null;}}this.store.db.prepare('DELETE FROM reservations WHERE session_id=? AND epoch=?').run(this.id,this.epoch);}this.persist();})();return this.closeTask;
   }
-  async fail(error){if(this.expected(error))return;if(this.finished){this.store.audit(this.id,'host','late_failure',{message:error.message});return;}this.error=error.message;this.store.audit(this.id,'host','failure',{message:this.error});await this.control('stop');}
+  async fail(error){if(this.expected(error))return;if(this.finished){this.store.audit(this.id,'host','late_failure',{message:error.message});return;}if(!this.error)this.error=error.message;this.store.audit(this.id,'host','failure',{message:error.message});await this.control('stop');}
   async finish(state){
     if(this.finished)return;await this.closeHost();if(this.finished)return;
     if(!this.stopIntent&&this.hasWork())state='recording_failed';

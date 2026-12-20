@@ -82,6 +82,8 @@ export function repairStructured(raw) {
   return typeof value?.markdown === 'string' && f && typeof f === 'object' && ['findings', 'questions', 'nextDirections'].every(k => Array.isArray(f[k])) ? value : null;
 }
 const RAW_STRUCTURED_LIMIT = 4194304;
+const isToolBlock = b => Boolean(b && (b.type === 'tool_use' || b.type === 'server_tool_use' || b.type === 'mcp_tool_use'));
+const isDisallowedToolBlock = (b, hasSchema) => isToolBlock(b) && !(hasSchema && b.type === 'tool_use' && b.name === 'StructuredOutput');
 
 class ClaudeThread {
   constructor(host, {selection, instructions, cwd, outputSchema}) {
@@ -97,6 +99,7 @@ class ClaudeThread {
     this.proc.stderr.on('data', chunk => { this.stderr = (this.stderr + chunk.toString()).slice(-4000); });
     this.proc.stdin.on('error', () => {});
     this.proc.stdout.on('data', chunk => {
+      if (this.closed) return;
       buffer += decoder.write(chunk);
       if (Buffer.byteLength(buffer) > FRAME_LIMIT) return this.dead(new Error('Claude frame limit exceeded'));
       for (let end; (end = buffer.indexOf('\n')) >= 0;) {
@@ -104,6 +107,7 @@ class ClaudeThread {
         if (!line.trim()) continue;
         let msg; try { msg = JSON.parse(line); } catch { return this.dead(new Error('Malformed Claude frame')); }
         this.handle(msg);
+        if (this.closed) return;
       }
     });
     this.proc.once('error', e => this.dead(e));
@@ -129,22 +133,31 @@ class ClaudeThread {
   // The model, credential source and tool list are attested by the CLI's init
   // message, which it emits at the start of every turn.
   checkInit(m) {
-    if (m.model !== this.selection.modelId) return `Claude Code admitted ${m.model}, not the requested ${this.selection.modelId}`;
-    if (!this.host.allowApiKey && m.apiKeySource !== 'none') return `Claude Code used ${m.apiKeySource}; only the subscription login is allowed`;
+    if (m.model !== this.selection.modelId) return {method: 'init:model', message: `Claude Code admitted ${m.model}, not the requested ${this.selection.modelId}`};
+    if (!this.host.allowApiKey && m.apiKeySource !== 'none') return {method: 'init:billing', message: `Claude Code used ${m.apiKeySource}; only the subscription login is allowed`};
     const tools = Array.isArray(m.tools) ? m.tools : ['unknown'];
     const allowed = this.schema ? tools.every(t => t === 'StructuredOutput') && tools.length <= 1 : tools.length === 0;
-    if (!allowed) return 'Claude Code exposed tools to a research worker: ' + tools.join(', ');
-    if ((m.mcp_servers ?? []).length) return 'Claude Code connected MCP servers to a research worker';
+    if (!allowed) return {method: 'init:tools', message: 'Claude Code exposed tools to a research worker: ' + tools.join(', ')};
+    const mcp = m.mcp_servers === undefined ? [] : Array.isArray(m.mcp_servers) ? m.mcp_servers : ['unknown'];
+    if (mcp.length) return {method: 'init:mcp_servers', message: 'Claude Code connected MCP servers to a research worker'};
     return null;
+  }
+  violation(method, message) {
+    if (this.closed) return;
+    this.host.emit('forbiddenRequest', {method, threadId: this.id, message});
+    this.dead(new Error(message));
   }
   handle(m) {
     const t = this.turn;
     if (m.type === 'rate_limit_event' && m.rate_limit_info) { this.host.emit('notification', {method: 'account/rateLimits/updated', params: {rateLimits: claudeRateLimits(m.rate_limit_info)}}); return; }
     if (m.type === 'system' && m.subtype === 'compact_boundary' && this.turn) this.notify(this.turn.id, 'item/completed', {item: {type: 'contextCompaction', id: `${this.turn.id}:compact`}});
     if (m.type === 'system' && m.subtype === 'init') {
-      this.init = {model: m.model, apiKeySource: m.apiKeySource, tools: m.tools ?? [], mcpServers: (m.mcp_servers ?? []).length, permissionMode: m.permissionMode};
       const problem = this.checkInit(m);
-      if (problem && t) { t.error = problem; this.interrupt(t.id); }
+      if (problem) {
+        this.violation(problem.method, problem.message);
+        return;
+      }
+      this.init = {model: m.model, apiKeySource: m.apiKeySource, tools: m.tools ?? [], mcpServers: (m.mcp_servers ?? []).length, permissionMode: m.permissionMode};
       return;
     }
     if (!t) return;
@@ -152,9 +165,10 @@ class ClaudeThread {
       const e = m.event ?? {};
       if (e.type === 'content_block_start') {
         const b = e.content_block ?? {};
-        if (b.type === 'tool_use' && !(this.schema && b.name === 'StructuredOutput')) {
-          this.host.emit('forbiddenRequest', {method: 'tool_use:' + b.name, threadId: this.id});
-          t.error = 'Research tool boundary crossed: ' + b.name; this.interrupt(t.id);
+        if (isDisallowedToolBlock(b, Boolean(this.schema))) {
+          const name = b.name || b.type;
+          this.violation('tool_use:' + name, 'Research tool boundary crossed: ' + name);
+          return;
         }
         if (b.type === 'text' && !this.schema) t.current = `${t.id}:${++t.items}`;
         if (b.type === 'tool_use' && this.schema && b.name === 'StructuredOutput') t.raw = '';
@@ -167,26 +181,47 @@ class ClaudeThread {
     }
     // The CLI reports a rejected StructuredOutput call as a tool result. If the rejected text needs only its missing
     // closing brackets, keep it and interrupt the blind rewrite the CLI has already asked for.
-    if (m.type === 'user' && this.schema && !t.salvaged && typeof t.raw === 'string') {
-      const rejected = (m.message?.content ?? []).some(c => c.type === 'tool_result' && c.is_error && /could not be parsed as JSON/.test(typeof c.content === 'string' ? c.content : JSON.stringify(c.content ?? '')));
-      if (rejected) {
-        const value = repairStructured(t.raw); t.rejections = (t.rejections ?? 0) + 1;
-        // Keep what the next repair rule would need: the size and the tail of a rejection we could not repair.
-        if (!value && (t.unrepaired ??= []).length < 2) t.unrepaired.push({bytes: t.raw.length, tail: t.raw.slice(-200)});
-        t.raw = undefined; if (value) { t.salvaged = JSON.stringify(value); this.repairs = (this.repairs ?? 0) + 1; this.interrupt(t.id); }
+    if (m.type === 'user') {
+      const content = Array.isArray(m.message?.content) ? m.message.content : [];
+      if (!this.schema && content.some(c => c?.type === 'tool_result')) {
+        this.violation('tool_result', 'Research tool boundary crossed: tool_result');
+        return;
+      }
+      if (this.schema && !t.salvaged && typeof t.raw === 'string') {
+        const rejected = content.some(c => c.type === 'tool_result' && c.is_error && /could not be parsed as JSON/.test(typeof c.content === 'string' ? c.content : JSON.stringify(c.content ?? '')));
+        if (rejected) {
+          const value = repairStructured(t.raw); t.rejections = (t.rejections ?? 0) + 1;
+          // Keep what the next repair rule would need: the size and the tail of a rejection we could not repair.
+          if (!value && (t.unrepaired ??= []).length < 2) t.unrepaired.push({bytes: t.raw.length, tail: t.raw.slice(-200)});
+          t.raw = undefined; if (value) { t.salvaged = JSON.stringify(value); this.repairs = (this.repairs ?? 0) + 1; this.interrupt(t.id); }
+        }
       }
       return;
     }
-    // With partial messages on, each completed content block arrives as its own
-    // assistant message. Only text blocks are published; thinking never is.
-    if (m.type === 'assistant' && !this.schema) {
-      for (const c of m.message?.content ?? []) if (c.type === 'text') {
-        const id = t.current ?? `${t.id}:${++t.items}`; t.current = null;
-        this.notify(t.id, 'item/completed', {item: {type: 'agentMessage', id, text: c.text ?? ''}});
+    // Check every assistant message (streaming or non-streaming, thinker or structured worker) for
+    // disallowed tool_use blocks before publishing any text. Thinking blocks are never published.
+    if (m.type === 'assistant') {
+      const content = Array.isArray(m.message?.content) ? m.message.content : [];
+      for (const c of content) {
+        if (isDisallowedToolBlock(c, Boolean(this.schema))) {
+          const name = c.name || c.type;
+          this.violation('tool_use:' + name, 'Research tool boundary crossed: ' + name);
+          return;
+        }
+      }
+      if (!this.schema) {
+        for (const c of content) if (c.type === 'text') {
+          const id = t.current ?? `${t.id}:${++t.items}`; t.current = null;
+          this.notify(t.id, 'item/completed', {item: {type: 'agentMessage', id, text: c.text ?? ''}});
+        }
       }
       return;
     }
     if (m.type === 'result') {
+      if (!t.error && !t.interrupted && m.subtype === 'success' && !m.is_error && !this.init) {
+        this.violation('init:missing', 'Claude Code completed a turn without init attestation');
+        return;
+      }
       this.turn = null; let status, error = null;
       if (t.error) { status = 'failed'; error = t.error; }
       else if (t.salvaged) { status = 'completed'; this.notify(t.id, 'item/completed', {item: {type: 'agentMessage', id: `${t.id}:structured`, text: t.salvaged}}); }
