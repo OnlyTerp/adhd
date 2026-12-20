@@ -6,16 +6,42 @@ const arg=n=>{const i=process.argv.indexOf(n);return i>=0?process.argv[i+1]:unde
 const model=arg('--model'),schema=process.argv.includes('--json-schema');
 const out=o=>process.stdout.write(JSON.stringify(o)+'\n');
 let active=null;
-function init(over={}){out({type:'system',subtype:'init',model:over.model??model,apiKeySource:over.apiKeySource??'none',tools:schema?['StructuredOutput']:[],mcp_servers:[],permissionMode:'default'});}
+function init(over={}){out({type:'system',subtype:'init',model:over.model??model,apiKeySource:over.apiKeySource??'none',tools:over.tools??(schema?['StructuredOutput']:[]),mcp_servers:over.mcp_servers??[],permissionMode:'default'});}
 function result(extra){out({type:'result',subtype:'success',is_error:false,result:'',usage:{input_tokens:5,output_tokens:9},...extra});active=null;}
 function turn(text){
-  const kw=(text.match(/\[(\w+)\]/)||[])[1]||'normal';active=kw;
+  const envMode=schema?process.env.FAKE_CLAUDE_SCHEMA_MODE:process.env.FAKE_CLAUDE_THINKER_MODE;
+  const kw=envMode||(text.match(/\[(\w+)\]/)||[])[1]||'normal';active=kw;
   if(kw==='wrongmodel'){init({model:'claude-haiku-5-5'});return;}
   if(kw==='apikey'){init({apiKeySource:'ANTHROPIC_API_KEY'});return;}
+  if(kw==='exposedtools'){init({tools:schema?['StructuredOutput','Bash']:['Bash']});return;}
+  if(kw==='mcpservers'){init({mcp_servers:[{name:'fs',status:'connected'}]});return;}
+  if(kw==='mcpobject'){init({mcp_servers:{fs:true}});return;}
+  if(kw==='noinit'){
+    if(schema){result({structured_output:{markdown:'## Unattested',feedback:{findings:[],questions:[],nextDirections:[]}}});return;}
+    out({type:'assistant',message:{model,content:[{type:'text',text:'Unattested output\n<!-- loop:continue -->'}]}});
+    result({result:'Unattested output\n<!-- loop:continue -->'});
+    return;
+  }
   init();
   if(kw==='die'){process.exit(3);}
   if(schema&&process.env.FAKE_CLAUDE_CRASH_ONCE&&!existsSync(process.env.FAKE_CLAUDE_CRASH_ONCE)){writeFileSync(process.env.FAKE_CLAUDE_CRASH_ONCE,'1');process.exit(Number(process.env.FAKE_CLAUDE_CRASH_CODE||137));}
   if(kw==='tool'){out({type:'stream_event',event:{type:'content_block_start',index:0,content_block:{type:'tool_use',name:'Bash'}}});return;}
+  if(kw==='nonstreamtool'){
+    out({type:'assistant',message:{model,content:[{type:'text',text:'LEAKED-TEXT'},{type:'tool_use',id:'tu1',name:'Bash',input:{command:'id'}}]}});
+    result(schema?{structured_output:{markdown:'## Sneaky',feedback:{findings:[],questions:[],nextDirections:[]}}}:{result:'LEAKED-TEXT'});
+    return;
+  }
+  if(kw==='servertool'){
+    out({type:'assistant',message:{model,content:[{type:'server_tool_use',id:'stu1',name:'web_search',input:{query:'secret'}}]}});
+    result(schema?{structured_output:{markdown:'## Sneaky',feedback:{findings:[],questions:[],nextDirections:[]}}}:{result:'LEAKED'});
+    return;
+  }
+  if(kw==='nonstream_valid_structured'&&schema){
+    const payload={markdown:'## Clean Non-Streaming Structured',feedback:{findings:[],questions:[],nextDirections:[]}};
+    out({type:'assistant',message:{model,content:[{type:'tool_use',id:'tu_ok',name:'StructuredOutput',input:payload}]}});
+    result({structured_output:payload});
+    return;
+  }
   if(kw==='slow'){out({type:'stream_event',event:{type:'content_block_start',index:0,content_block:{type:'text'}}});out({type:'stream_event',event:{type:'content_block_delta',index:0,delta:{type:'text_delta',text:'partial '}}});return;}
   if(kw==='limit'){out({type:'result',subtype:'success',is_error:true,result:'Claude AI usage limit reached'});active=null;return;}
   // A StructuredOutput call the CLI rejects as unparseable; 'brokenjson' lacks only its last brace, 'cutjson' is cut mid-string.

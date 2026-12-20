@@ -47,13 +47,22 @@ test('Claude turns publish only text, intact across split UTF-8, and never think
   assert.equal(second.done.status, 'completed');
 });
 
-test('wrong admitted model and API-key billing fail the turn', async t => {
-  const {host, run} = await setupHost(t);
+test('wrong admitted model and API-key billing emit forbiddenRequest, fail the turn, and close the thread', async t => {
+  const {host, run, forbidden} = await setupHost(t);
   const a = await host.thread(opus, thinkerInstructions);
   const wrong = await run(a.threadId, '[wrongmodel]');
-  assert.equal(wrong.done.status, 'failed'); assert.match(wrong.done.error.message, /claude-haiku-5-5, not the requested claude-opus-5-5/);
-  const key = await run(a.threadId, '[apikey]');
-  assert.equal(key.done.status, 'failed'); assert.match(key.done.error.message, /only the subscription login/);
+  assert.equal(wrong.done.status, 'failed');
+  assert.equal(wrong.done.threadClosed, true);
+  assert.match(wrong.done.error.message, /claude-haiku-5-5, not the requested claude-opus-5-5/);
+  assert.equal(forbidden.at(-1)?.method, 'init:model');
+  await assert.rejects(host.request('turn/start', {threadId: a.threadId, input: [{type: 'text', text: '[normal]'}]}), /closed/);
+  const b = await host.thread(opus, thinkerInstructions);
+  const key = await run(b.threadId, '[apikey]');
+  assert.equal(key.done.status, 'failed');
+  assert.equal(key.done.threadClosed, true);
+  assert.match(key.done.error.message, /only the subscription login/);
+  assert.equal(forbidden.at(-1)?.method, 'init:billing');
+  await assert.rejects(host.request('turn/start', {threadId: b.threadId, input: [{type: 'text', text: '[normal]'}]}), /closed/);
 });
 
 test('a tool call is reported as a boundary crossing and fails the turn', async t => {

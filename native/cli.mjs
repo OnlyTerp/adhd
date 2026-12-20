@@ -10,7 +10,7 @@ const [command,...args]=process.argv.slice(2);
 const option=name=>{const i=args.indexOf(name);return i<0?undefined:args[i+1];};
 const dataDir=option('--data')||process.env.GOAL_LOOP_DATA||defaultDataDir();
 const store=new Store(dataDir),runtime=new Runtime(store);let web,closing=false;
-async function close(){if(closing)return;closing=true;await runtime.close();await web?.close();store.close();process.stdin.removeAllListeners('data');process.stdin.pause();}
+async function close(){if(closing)return;closing=true;const runtimeClosed=runtime.close(),webClosed=web?.close();await Promise.allSettled([runtimeClosed,webClosed]);store.close();process.stdin.removeAllListeners('data');process.stdin.pause();}
 try{
   if(command==='catalog'){console.log(JSON.stringify(await runtime.catalog(),null,2));await close();}
   else if(command==='verify-package'){const bundle=JSON.parse(readFileSync(option('--package'),'utf8'));console.log(JSON.stringify(Store.verifyPackage(bundle),null,2));await close();}

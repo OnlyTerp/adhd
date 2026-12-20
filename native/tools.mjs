@@ -44,17 +44,32 @@ export function defaultThinker(cat){
   const m=models[0];if(!m&&spent.size)throw new Error('Every installed backend is at its plan limit: '+[...spent].join(', ')+'. Read goal_loop_catalog.');if(!m)throw new Error('No research model is installed. Read goal_loop_catalog for what each backend needs.');
   return {backend:m.backend,modelId:m.id,speedId:m.speeds?.[0]?.id??'standard',reasoning:m.efforts?.includes('max')?'max':m.efforts?.[0]??'default'};
 }
-export function toolService(runtime,web){
+export function toolService(runtime,web,{catalogTtlMs=60000}={}){
   // Cached briefly: sign-ins, endpoint edits and plan usage change while the server runs.
-  let catalog,at=0;const readCatalog=()=>{if(!catalog||Date.now()-at>60000){at=Date.now();catalog=runtime.catalog().catch(e=>{catalog=null;throw e;});}return catalog;};
+  let catalog=null,catalogAt=null;
+  const readCatalog=()=>{
+    runtime.ensureOpen?.();
+    const now=(runtime.now??Date.now)();
+    if(!catalog||(catalogAt!==null&&now-catalogAt>=catalogTtlMs)){
+      const p=runtime.catalog().then(
+        cat=>{if(catalog===p)catalogAt=(runtime.now??Date.now)();return cat;},
+        e=>{if(catalog===p){catalog=null;catalogAt=null;}throw e;}
+      );
+      catalog=p;
+      catalogAt=null;
+    }
+    return catalog;
+  };
   return async(name,a={})=>{
     let value;const store=runtime.store;
     switch(name){
       case 'goal_loop_start':{
+        runtime.ensureOpen?.();
         const seed=readSeed(a);
         if(a.configuration!==undefined&&(!a.configuration||typeof a.configuration!=='object'||Array.isArray(a.configuration)))throw new Error('configuration must be an object');
         const rawConfig=a.configuration?.thinkers?a.configuration:{...a.configuration,thinkers:[defaultThinker(await readCatalog())]};
         const validated=validateConfiguration(rawConfig);
+        runtime.ensureOpen?.();
         const id=store.prepare(seed);
         value=runtime.start(id,validated);
         break;

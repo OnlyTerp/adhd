@@ -10,13 +10,14 @@ const script=readFileSync(new URL('./browser.js',import.meta.url),'utf8');
 if(!studioHTML.includes('globalThis.goalLoopNative'))throw new Error('Rebuild the Studio view with its native adapter interface.');
 const nativeTemplate=studioHTML;
 const html=nativeTemplate.replace('</head>','<link rel="stylesheet" href="/native-assets/katex.min.css"><script src="/native-assets/renderer.js"></script></head>').replace('</body>','<script>'+script+'</script></body>');
-export async function serve(runtime,{port=0}={}){
-  let origin,catalogPromise;
+export async function serve(runtime,{port=0,catalogTtlMs=60000}={}){
+  let origin,catalogPromise=null,catalogAt=null,closing=false,closePromise=null;
   const inflight=new Set();
   const server=createServer(async(req,res)=>{
     let release;const done=new Promise(r=>{release=r;});inflight.add(done);
-    const send=(status,body,type='application/json')=>{res.writeHead(status,{'content-type':type,'cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'no-referrer','content-security-policy':"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; connect-src 'self'"});res.end(type==='application/json'?JSON.stringify(body):body);};
+    const send=(status,body,type='application/json')=>{if(res.writableEnded||res.destroyed)return;res.writeHead(status,{'content-type':type,'cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'no-referrer','content-security-policy':"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; connect-src 'self'"});res.end(type==='application/json'?JSON.stringify(body):body);};
     try{
+      if(closing||runtime.closing||runtime.closed)return send(503,{error:'Server is shutting down'});
       if(req.headers.host!==new URL(origin).host||(req.headers.origin&&req.headers.origin!==origin))return send(403,{error:'Origin not permitted'});
       const url=new URL(req.url,origin);
       if(req.method==='GET'&&/^\/native-assets\/(renderer\.js|katex\.min\.css|fonts\/[a-zA-Z0-9_.-]+\.woff2?)$/.test(url.pathname)){
@@ -32,7 +33,18 @@ export async function serve(runtime,{port=0}={}){
         runtime.store.workspace(url.searchParams.get('session'));return send(200,html,'text/html;charset=utf-8');
       }
       if(req.method==='GET'&&url.pathname==='/api/runtime/catalog'){
-        if(!catalogPromise)catalogPromise=runtime.catalog().catch(e=>{catalogPromise=null;throw e;});return send(200,await catalogPromise);
+        const now=(runtime.now??Date.now)();
+        const forceRefresh=url.searchParams.get('refresh')==='1';
+        const expired=catalogAt!==null&&now-catalogAt>=catalogTtlMs;
+        if(!catalogPromise||(catalogAt!==null&&(expired||forceRefresh))){
+          const p=runtime.catalog().then(
+            cat=>{if(catalogPromise===p)catalogAt=(runtime.now??Date.now)();return cat;},
+            e=>{if(catalogPromise===p){catalogPromise=null;catalogAt=null;}throw e;}
+          );
+          catalogPromise=p;
+          catalogAt=null;
+        }
+        return send(200,await catalogPromise);
       }
       if(req.method!=='POST')return send(404,{error:'Not found'});
       if(req.headers.origin!==origin||!req.headers['content-type']?.includes('application/json'))return send(403,{error:'Same-origin JSON requests required'});
@@ -46,8 +58,10 @@ export async function serve(runtime,{port=0}={}){
         if(input.contextFile!==undefined)throw new Error('contextFile is not allowed over HTTP; supply inline context instead.');
         const hasSessionId=input.sessionId!==undefined&&input.sessionId!==null&&input.sessionId!=='';
         if(!hasSessionId){
+          runtime.ensureOpen?.();
           const seed=readSeed(input,{allowFilePath:false});
           const validated=validateConfiguration(input.configuration);
+          runtime.ensureOpen?.();
           const targetId=runtime.store.prepare(seed);
           result=runtime.start(targetId,validated);
         }else{
@@ -66,11 +80,17 @@ export async function serve(runtime,{port=0}={}){
       else if(url.pathname==='/api/runtime/document')result={markdown:runtime.store.document(input.sessionId)};
       else return send(404,{error:'Unknown operation'});
       return send(200,result);
-    }catch(e){send(400,{error:e.message});}
+    }catch(e){send(e?.code==='RUNTIME_CLOSED'?503:400,{error:e.message});}
     finally{inflight.delete(done);release();}
   });
   server.requestTimeout=30000;server.keepAliveTimeout=30000;server.headersTimeout=35000;
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'127.0.0.1',resolve);});
   origin=`http://127.0.0.1:${server.address().port}`;
-  return {origin,url:id=>`${origin}/?session=${encodeURIComponent(id)}`,close:async()=>{await new Promise(resolve=>{server.close(resolve);server.closeAllConnections();});await Promise.allSettled([...inflight]);}};
+  const close=()=>{
+    if(closePromise)return closePromise;
+    closing=true;
+    closePromise=(async()=>{await new Promise(resolve=>{server.close(resolve);server.closeAllConnections();});await Promise.allSettled([...inflight]);})();
+    return closePromise;
+  };
+  return {origin,url:id=>`${origin}/?session=${encodeURIComponent(id)}`,close};
 }
